@@ -1,0 +1,21 @@
+{
+  "name": "cc-a2a-peer",
+  "version": "0.1.0",
+  "description": "Makes the running Claude Code session a callable A2A agent via a switchboard reverse channel (outbound only; no open ports).",
+  "license": "MIT",
+  "author": { "name": "aorizondo", "url": "https://github.com/aorizondo" },
+  "userConfig": {
+    "relayUrl": {
+      "type": "string",
+      "title": "Relay URL",
+      "description": "Relay/switchboard base URL the session dials out to.",
+      "default": "http://127.0.0.1:8080"
+    },
+    "peerName": {
+      "type": "string",
+      "title": "Peer name",
+      "description": "This peer's name in the relay directory and Agent Card.",
+      "default": "claude-cloud"
+    }
+  }
+}

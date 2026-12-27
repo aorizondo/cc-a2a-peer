@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "aquelarre",
+  "description": "A2A pieces for Claude Code and OpenCode.",
+  "owner": {
+    "name": "aorizondo",
+    "url": "https://github.com/aorizondo"
+  },
+  "plugins": [
+    {
+      "name": "cc-a2a-peer",
+      "description": "Makes the running Claude Code session a callable A2A agent via a switchboard reverse channel (outbound only; no open ports).",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}
