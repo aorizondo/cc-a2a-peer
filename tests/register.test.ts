@@ -360,3 +360,31 @@ describe('who holds the name on this machine', () => {
     expect((store.get(KEY) as any)?.beatAt).toBeGreaterThan(first)
   })
 })
+
+describe('peer name', () => {
+  test('CC_A2A_PEER_NAME wins over the option', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT, CC_A2A_PEER_NAME: 'custom' })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+
+    expect(Object.keys(hub.peers)).toEqual(['custom'])
+    expect(hub.calls.find((c) => c.path === '/channel')).toBeTruthy()
+  })
+
+  test('{session} becomes the session short id', { options: { ...OPTIONS, peerName: 'cloud-{session}' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+
+    // fakeHub answers $.session.id() with "me".
+    expect(Object.keys(hub.peers)).toEqual(['cloud-me'])
+  })
+})

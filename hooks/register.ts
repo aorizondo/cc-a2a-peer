@@ -182,6 +182,11 @@ export const register: Register = (on, options) => {
     } catch {
       /* no id: the lease then reads as nobody's */
     }
+    // The name: CC_A2A_PEER_NAME wins over the peerName option, and "{session}"
+    // in it becomes this session's short id, so parallel cloud sessions each
+    // get their own (e.g. "cloud-{session}" -> "cloud-1a2b3c4d").
+    const envName = ((await $.env.get('CC_A2A_PEER_NAME')) || '').trim()
+    ctx.name = resolvePeerName(envName || ctx.name, ctx.sessionId)
     // By default wait for the first prompt: the daemon's pre-started (spare)
     // background sessions boot fully but never get one, so they never take
     // the name. A scheduled or headless run gets its prompt at once.
@@ -606,6 +611,13 @@ async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string)
       announceEnd($, ctx, t)
     }
   }
+}
+
+// Hub rule for names: [A-Za-z0-9._-], 1-64 chars.
+function resolvePeerName(template: string, sessionId: string): string {
+  const short = sessionId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'session'
+  const name = template.replace(/\{session\}/g, short).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64)
+  return name || 'claude-cloud'
 }
 
 function workingCount(ctx: Ctx): number {

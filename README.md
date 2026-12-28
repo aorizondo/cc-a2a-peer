@@ -27,7 +27,10 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   accepts it in the hub's Peers page). Used only for the first registration.
   In a cloud environment set it as an environment variable / secret.
 - **`peerName`** (plugin option) — name in the relay directory / Agent Card.
-  Must be unique per concurrently running session.
+  Must be unique per concurrently running session. `{session}` in it becomes
+  the session's short id (`cloud-{session}` → `cloud-1a2b3c4d`), so parallel
+  cloud sessions each get their own name. The **`CC_A2A_PEER_NAME`**
+  environment variable, when set, overrides the option.
 - **`connectOn`** (plugin option) — `first-prompt` (default): connect when the
   session gets its first prompt; `start`: connect as the session starts.
   The default keeps the daemon's **pre-started background sessions** (`bg-spare`
