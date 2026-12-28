@@ -5,16 +5,18 @@ import type { Register } from 'claude-code'
  *
  * It dials OUT to a switchboard-style relay (reverse channel), so the session
  * needs no open port and works inside a cloud VM with no inbound IP. Each
- * incoming A2A request is handled by a subagent spawned IN THIS SESSION
- * (no second CLI, no Docker), and the answer is posted back over the channel.
+ * incoming A2A request is handled IN THIS SESSION (no second CLI, no Docker),
+ * and the answer is posted back over the channel.
  *
+ * WHERE: by default (runIn: main) each request is a turn of the MAIN
+ *   conversation ($.prompt.submit), so the session that holds the task's
+ *   instructions does the work; runIn: subagent uses a runner subagent.
  * PROGRESS MODEL: wait with a limit, then polling (no streaming needed from the hub).
- *   - `message/send` creates a Task, starts the subagent and waits for it: up
- *     to 50 s by default (under the switchboard chat's 60 s), up to 540 s with
- *     `configuration.blocking: true`, not at all with `blocking: false`. It
- *     returns the Task `completed` with the answer, or still `working`.
- *   - `tasks/get` returns the Task's current state and progress; when the
- *     subagent finishes it is `completed` with the result.
+ *   - `message/send` waits for the turn: up to 50 s by default (under the
+ *     switchboard chat's 60 s), up to 540 s with `configuration.blocking:
+ *     true`, not at all with `blocking: false`. It returns the Task
+ *     `completed` with every message written along the way, or still `working`.
+ *   - `tasks/get` returns the Task's current state and the updates so far.
  *   Each poll is an independent request the one-shot reverse channel supports.
  *
  * Reverse-channel contract (bacnh85/a2a-switchboard, verified 2026-12-28):
@@ -34,14 +36,17 @@ type Opts = {
   relayUrl?: string
   peerName?: string
   connectOn?: string // 'first-prompt' (default) | 'start'
+  runIn?: string     // 'main' (default) | 'subagent'
 }
 
 type EngineArg = any
 
 type Task = {
   id: string
+  contextId: string     // the conversation this task belongs to
   state: 'working' | 'completed' | 'failed'
   text: string
+  updates: string[]     // what the runner wrote along the way (its interim messages)
   progress: string[]
   done: Promise<void>   // resolves when the task leaves `working`
   finish: () => void
@@ -73,9 +78,13 @@ type Ctx = {
   lastLog: string
   tasks: Map<string, Task>
   agentToTask: Map<string, string>
+  contexts: Map<string, string>  // contextId -> the runner that last answered in it
+  inMain: boolean                // run requests as turns of the main conversation
+  turnToTask: Map<string, string> // main-conversation turnId -> taskId
 }
 
 const COMMAND = 'a2a-peer'
+const DEFAULT_CONTEXT = 'default'
 const GEN = { plugin: 'cc-a2a-peer', key: 'generation' } as const
 const ACTIVE = { plugin: 'cc-a2a-peer', key: 'active' } as const
 
@@ -125,23 +134,63 @@ export const register: Register = (on, options) => {
     lastLog: '',
     tasks: new Map(),
     agentToTask: new Map(),
+    contexts: new Map(),
+    inMain: cfg.runIn !== 'subagent',
+    turnToTask: new Map(),
   }
 
   // The subagent's final answer arrives as turn.complete -> completes the task.
   on('turn.complete', ($, e, next) => {
     const id = e.agentId
+    if (!id) {
+      // A turn of the main conversation: is it one an A2A request started?
+      const taskId = ctx.turnToTask.get(e.turnId)
+      const t = taskId ? ctx.tasks.get(taskId) : undefined
+      if (t) {
+        ctx.turnToTask.delete(e.turnId)
+        addUpdate(t, e.answer ?? '')
+        const text = t.updates.join('\n\n')
+        if (e.isAborted) settleTask(t, 'failed', text || 'the turn was interrupted')
+        else settleTask(t, 'completed', text)
+        announceEnd($, ctx, t)
+      }
+    }
     if (id) {
       const taskId = ctx.agentToTask.get(id)
       if (taskId) {
         ctx.agentToTask.delete(id)
         const t = ctx.tasks.get(taskId)
         if (t) {
-          settleTask(t, 'completed', e.answer ?? '')
+          addUpdate(t, e.answer ?? '')
+          settleTask(t, 'completed', t.updates.join('\n\n'))
           announceEnd($, ctx, t)
         }
       }
     }
     return next(e)
+  })
+
+  // Bind a main-conversation turn to the A2A task whose prompt started it.
+  on('turn.start', ($, e, next) => {
+    if (!e.agentId) {
+      const m = /\(A2A task (t-\d+-\d+)\)/.exec(e.text ?? '')
+      if (m && ctx.tasks.get(m[1]!)?.state === 'working') ctx.turnToTask.set(e.turnId, m[1]!)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Each model step of a runner: keep what it wrote (its interim updates, the
+  // messages it sends between tool calls), not only its final answer.
+  on('turn.step', async function* ($, e, next) {
+    const r = yield* next(e)
+    try {
+      const taskId = e.agentId ? ctx.agentToTask.get(e.agentId) : ctx.turnToTask.get(e.turnId)
+      const t = taskId ? ctx.tasks.get(taskId) : undefined
+      if (t && r && typeof r.answer === 'string') addUpdate(t, r.answer)
+    } catch {
+      /* bookkeeping only: never disturb the step */
+    }
+    return r
   })
 
   // Best-effort progress: note each tool the runner subagent invokes.
@@ -161,7 +210,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     ctx.token = (await $.env.get('CC_A2A_RELAY_TOKEN')) || ''
-    try {
+    if (!ctx.inMain) try {
       await $.agent.register({
         name: 'runner',
         description: 'Executes a task sent by a remote agent over A2A.',
@@ -175,7 +224,7 @@ export const register: Register = (on, options) => {
       await $.command.register({
         name: COMMAND,
         description: 'A2A peer: status, connect or disconnect this session on the hub',
-        argumentHint: '[status|connect|disconnect]',
+        argumentHint: '[status|connect|disconnect|reset]',
         immediate: true,
       })
     } catch (err) {
@@ -235,8 +284,13 @@ export const register: Register = (on, options) => {
       ctx.state = 'stopped'
       return { text: freed ? `Disconnected and deregistered "${ctx.name}".` : `Disconnected "${ctx.name}".` }
     }
+    if (verb === 'reset') {
+      const n = ctx.contexts.size
+      ctx.contexts.clear()
+      return { text: `Forgot ${n} conversation${n === 1 ? '' : 's'}: the next A2A message starts afresh.` }
+    }
     if (verb === 'status') return { text: statusText(ctx) }
-    return { text: `Usage: /${COMMAND} [status|connect|disconnect]` }
+    return { text: `Usage: /${COMMAND} [status|connect|disconnect|reset]` }
   }).catch(() => ({ text: `/${COMMAND} failed; run /${COMMAND} status` }))
 
   // Free the name on the way out, so the next session can register it. Exits
@@ -625,8 +679,12 @@ async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unk
       .join('\n')
       .trim()
     if (!prompt) return rpcError(rpcId, -32602, 'no text in message')
+    // One conversation per contextId; a caller that sends none (the
+    // switchboard chat) shares the default one.
+    const rawCtx = rpc?.params?.message?.contextId ?? rpc?.params?.contextId
+    const contextId = typeof rawCtx === 'string' && rawCtx ? rawCtx.slice(0, 200) : DEFAULT_CONTEXT
     const taskId = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
-    const task = newTask(taskId)
+    const task = newTask(taskId, contextId)
     ctx.tasks.set(taskId, task)
     uiToast($, `A2A task received: ${oneLine(prompt, 100)}`)
     uiStatus($, `A2A ▸ starting (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
@@ -651,12 +709,20 @@ async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unk
   return rpcError(rpcId, -32601, `method not supported: ${method}`)
 }
 
-function newTask(id: string): Task {
+function newTask(id: string, contextId: string): Task {
   let finish = () => {}
   const done = new Promise<void>((resolve) => {
     finish = resolve
   })
-  return { id, state: 'working', text: '', progress: [], done, finish }
+  return { id, contextId, state: 'working', text: '', updates: [], progress: [], done, finish }
+}
+
+// Append one message the runner wrote, skipping blanks and exact repeats (the
+// last step's text arrives again as turn.complete's answer).
+function addUpdate(t: Task, text: string): void {
+  const s = text.trim()
+  if (!s || t.updates[t.updates.length - 1] === s || t.updates.length >= 200) return
+  t.updates.push(s)
 }
 
 function settleTask(t: Task, state: 'completed' | 'failed', text: string): void {
@@ -667,8 +733,20 @@ function settleTask(t: Task, state: 'completed' | 'failed', text: string): void 
 }
 
 async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string): Promise<void> {
+  if (ctx.inMain) return startMainTurn($, ctx, taskId, prompt)
   try {
-    const spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
+    const contextId = ctx.tasks.get(taskId)?.contextId ?? DEFAULT_CONTEXT
+    const parent = ctx.contexts.get(contextId)
+    let spawned = parent
+      ? // Continue the conversation: a fork copies the last runner's
+        // conversation (it may be resting; it is rebuilt from its record).
+        await $.agent.spawn({ subagentType: 'fork', parentAgentId: parent, prompt, description: 'a2a task' })
+      : await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
+    if (parent && (spawned.deny || !spawned.agentId) && !NO_SESSION.test(String(spawned.deny ?? ''))) {
+      // The old runner can't be continued: start the conversation afresh.
+      ctx.contexts.delete(contextId)
+      spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
+    }
     if (spawned.deny && NO_SESSION.test(String(spawned.deny))) throw new Error(String(spawned.deny))
     if (spawned.deny || !spawned.agentId) {
       const t = ctx.tasks.get(taskId)
@@ -679,6 +757,8 @@ async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string)
       return
     }
     ctx.agentToTask.set(spawned.agentId, taskId)
+    ctx.contexts.set(contextId, spawned.agentId)
+    if (ctx.contexts.size > 100) ctx.contexts.delete(ctx.contexts.keys().next().value as string)
   } catch (err) {
     const msg = String(err)
     const t = ctx.tasks.get(taskId)
@@ -698,6 +778,35 @@ async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string)
 
 // What the engine answers when this process has no session to run an agent in.
 const NO_SESSION = /not available in this mode|no session is bound/i
+
+// Hand the request to the main conversation as a turn of its own: the session
+// that holds the task's instructions and context does the work, and keeps
+// the session busy (so a scheduled run does not end mid-request). The turn
+// is told apart by the "(A2A task …)" mark; turn.step / turn.complete with
+// its turnId fill the task.
+async function startMainTurn($: EngineArg, ctx: Ctx, taskId: string, prompt: string): Promise<void> {
+  const text = [
+    `A2A request (A2A task ${taskId}) received through the switchboard by peer "${ctx.name}".`,
+    'Handle it in this conversation. Your replies in this turn, including the messages you write along the way, are sent back to the requester; the requester cannot see anything else.',
+    '',
+    prompt,
+  ].join('\n')
+  try {
+    await $.prompt.submit({ text })
+  } catch (err) {
+    const msg = String(err)
+    const t = ctx.tasks.get(taskId)
+    if (NO_SESSION.test(msg)) {
+      if (t) settleTask(t, 'failed', `peer "${ctx.name}" is not in a running session; try again`)
+      void leaveHub($, ctx, 'this process has no session to run tasks in')
+      return
+    }
+    if (t) {
+      settleTask(t, 'failed', `error: ${msg}`)
+      announceEnd($, ctx, t)
+    }
+  }
+}
 
 async function leaveHub($: EngineArg, ctx: Ctx, why: string): Promise<void> {
   ctx.stopped = true
@@ -744,12 +853,16 @@ function announceEnd($: EngineArg, ctx: Ctx, t: Task): void {
 
 // Minimal A2A 1.0 Task. TODO: confirm exact shape against a2a-cli.
 function taskObject(t: Task): unknown {
-  const progressText = t.progress.length ? t.progress.join('\n') : 'working…'
+  const progressText = t.updates.length
+    ? t.updates.join('\n\n')
+    : t.progress.length
+      ? t.progress.join('\n')
+      : 'working…'
   const body = t.state === 'completed' || t.state === 'failed' ? t.text : progressText
   return {
     kind: 'task',
     id: t.id,
-    contextId: t.id,
+    contextId: t.contextId,
     status: {
       state: t.state,
       message: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: body }] },

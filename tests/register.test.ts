@@ -16,6 +16,7 @@ function fakeHub(on: On, peers: Record<string, string> = {}, frames = '') {
   const logs: string[] = []
   const responses: any[] = []
   const toasts: string[] = []
+  const submitted: string[] = []
   let minted = 0
   const reply = (status: number, body: unknown = {}) => ({
     value: { status, ok: status >= 200 && status < 300, headers: {}, text: JSON.stringify(body) },
@@ -33,7 +34,10 @@ function fakeHub(on: On, peers: Record<string, string> = {}, frames = '') {
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'me' }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('http.fetch', (_, e) => {
     const u = new URL(e.url)
@@ -72,7 +76,7 @@ function fakeHub(on: On, peers: Record<string, string> = {}, frames = '') {
     }
     return reply(404)
   })
-  return { calls, logs, peers, responses, toasts }
+  return { calls, logs, peers, responses, toasts, submitted }
 }
 
 // The plugin's own store, in memory, so a test can read what the plugin kept.
@@ -271,7 +275,7 @@ describe('message/send', () => {
     return `event: request\ndata: ${JSON.stringify({ id: 'r1', method: 'POST', path: '/', body_b64: btoa(JSON.stringify(rpc)) })}\n\n`
   }
 
-  test('a failed spawn answers at once, without waiting out the limit', { options: OPTIONS }, async ($, on) => {
+  test('a failed spawn answers at once, without waiting out the limit', { options: { ...OPTIONS, runIn: 'subagent' } }, async ($, on) => {
     mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
     memStore(on)
     const clock = mock.clock(on)
@@ -287,7 +291,7 @@ describe('message/send', () => {
     expect(hub.toasts.some((t) => t.startsWith('A2A task failed'))).toBe(true)
   })
 
-  test('blocking: false answers working at once', { options: OPTIONS }, async ($, on) => {
+  test('blocking: false answers working at once', { options: { ...OPTIONS, runIn: 'subagent' } }, async ($, on) => {
     mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
     memStore(on)
     const clock = mock.clock(on)
@@ -452,7 +456,7 @@ describe('plugin reload', () => {
 })
 
 describe('a process with no session', () => {
-  test('when the runner cannot be spawned here, it leaves the hub', { options: OPTIONS }, async ($, on) => {
+  test('when the runner cannot be spawned here, it leaves the hub', { options: { ...OPTIONS, runIn: 'subagent' } }, async ($, on) => {
     mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
     memStore(on)
     const clock = mock.clock(on)
@@ -469,5 +473,54 @@ describe('a process with no session', () => {
     expect(hub.calls.some((c) => c.method === 'DELETE' && c.auth === 'ct-1')).toBe(true)
     expect(hub.peers.p1).toBeUndefined()
     expect(hub.calls.filter((c) => c.method !== 'DELETE').length).toBeLessThanOrEqual(before)
+  })
+})
+
+describe('requests in the main conversation (default)', () => {
+  test('a request becomes a main turn and its answer goes back', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const rpc = { jsonrpc: '2.0', id: 7, method: 'message/send', params: { message: { parts: [{ kind: 'text', text: 'Reply PONG' }] } } }
+    const frame = `event: request\ndata: ${JSON.stringify({ id: 'r1', method: 'POST', path: '/', body_b64: btoa(JSON.stringify(rpc)) })}\n\n`
+    const hub = fakeHub(on, {}, frame)
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    on('turn.complete', (_, e) => ({ text: (e as any).answer }) as any)
+
+    await start($)
+    await clock.settle()
+
+    // The request went to the main conversation, marked with its task.
+    const text = hub.submitted[0] ?? ''
+    expect(text).toContain('Reply PONG')
+    const taskId = /\(A2A task (t-\d+-\d+)\)/.exec(text)?.[1]
+    expect(taskId).toBeTruthy()
+    expect(hub.responses.length).toBe(0) // still waiting for the turn
+
+    const t = $ as any
+    await t.turn.start({ text, turnId: 'T1' })
+    await t.turn.complete({ turnId: 'T1', answer: 'PONG', durationMs: 5, isAborted: false, reason: 'answer', category: null, explanation: null })
+    await clock.settle()
+
+    expect(hub.responses[0]?.result?.status?.state).toBe('completed')
+    expect(hub.responses[0]?.result?.artifacts?.[0]?.parts?.[0]?.text).toBe('PONG')
+  })
+
+  test('a turn that is not an A2A request is left alone', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    on('turn.complete', (_, e) => ({ text: (e as any).answer }) as any)
+
+    await start($)
+    await clock.settle()
+    const t = $ as any
+    await t.turn.start({ text: 'the person typed this', turnId: 'T9' })
+    await t.turn.complete({ turnId: 'T9', answer: 'hi', durationMs: 5, isAborted: false, reason: 'answer', category: null, explanation: null })
+
+    expect(hub.responses.length).toBe(0)
+    expect(hub.toasts.length).toBe(0)
   })
 })

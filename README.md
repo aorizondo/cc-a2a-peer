@@ -31,6 +31,8 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   the session's short id (`cloud-{session}` → `cloud-1a2b3c4d`), so parallel
   cloud sessions each get their own name. The **`CC_A2A_PEER_NAME`**
   environment variable, when set, overrides the option.
+- **`runIn`** (plugin option) — `main` (default) or `subagent`: where requests
+  run (see below).
 - **`connectOn`** (plugin option) — `first-prompt` (default): connect when the
   session gets its first prompt; `start`: connect as the session starts.
   The default keeps the daemon's **pre-started background sessions** (`bg-spare`
@@ -38,19 +40,25 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   scheduled or headless run gets its prompt at once, so it connects right away.
   `/a2a-peer connect` connects at any time.
 
-## Answers and progress
+## Where requests run, answers and progress
 
-- `message/send` starts the task and **waits for the answer**: up to 50 s by
-  default (under the switchboard chat's 60 s, so its bubble shows the reply),
-  up to 540 s with `configuration.blocking: true`, not at all with
-  `blocking: false`. It returns the task `completed` with the answer, or still
-  `working`; then `tasks/get` polls it (progress = the tools the runner used).
-- In **this** session the task runs as a background subagent (no new session
-  opens). It shows a toast when a task arrives and when it ends, and the status
-  line shows the tool the runner is using.
-- The switchboard's reverse channel carries one answer per request, so live
-  progress to the caller is by polling `tasks/get`; true streaming would need a
-  patched hub.
+- **`runIn: main`** (default): each A2A request becomes a **turn of the main
+  conversation** (`$.prompt.submit`), the session that holds the scheduled
+  task's instructions and context. It keeps the session busy, so a scheduled
+  run does not end mid-request, and the conversation continues naturally from
+  one request to the next. A request that arrives while the session is busy
+  waits for it to be idle.
+- **`runIn: subagent`**: a `runner` subagent handles each request; requests with
+  the same `contextId` (or none, as the switchboard chat sends) continue the
+  same conversation by forking the last runner. `/a2a-peer reset` starts afresh.
+- The answer carries **every message written along the way** (the interim
+  updates between tool calls, from `turn.step`) and the final one, in order.
+- `message/send` waits for the answer: up to 50 s by default (under the
+  switchboard chat's 60 s), up to 540 s with `configuration.blocking: true`,
+  not at all with `blocking: false`. Past that it answers `working` with the
+  updates so far, and `tasks/get` polls it.
+- The switchboard's reverse channel carries one answer per request, so updates
+  reach the caller with the answer (or each `tasks/get`), not live.
 
 ## Identity and reconnects
 
