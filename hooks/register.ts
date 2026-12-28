@@ -63,6 +63,7 @@ type Ctx = {
   chanSecret: string
   sessionId: string    // this session's id: the holder recorded in the identity lease
   connectOnStart: boolean
+  gen: number          // this copy's generation in $.state (0 until session.start)
   started: boolean     // the loop was started once (auto-connect happens only once)
   beat: { cancel: () => void } | null  // lease heartbeat timer
   stopped: boolean
@@ -75,6 +76,7 @@ type Ctx = {
 }
 
 const COMMAND = 'a2a-peer'
+const GEN = { plugin: 'cc-a2a-peer', key: 'generation' } as const
 
 // A registration problem retrying cannot fix (missing/invalid token, revoked peer).
 class Fatal extends Error {}
@@ -112,6 +114,7 @@ export const register: Register = (on, options) => {
     chanSecret: '',
     sessionId: '',
     connectOnStart: cfg.connectOn === 'start',
+    gen: 0,
     started: false,
     beat: null,
     stopped: false,
@@ -187,10 +190,21 @@ export const register: Register = (on, options) => {
     // get their own (e.g. "cloud-{session}" -> "cloud-1a2b3c4d").
     const envName = ((await $.env.get('CC_A2A_PEER_NAME')) || '').trim()
     ctx.name = resolvePeerName(envName || ctx.name, ctx.sessionId)
+    // A reload (or an update) runs this again in a fresh copy and tells the old
+    // copy nothing: bump the generation so the old one sees it and retires.
+    let previous = 0
+    try {
+      previous = Number((await $.state.get(GEN)).value ?? 0)
+      ctx.gen = previous + 1
+      await $.state.set(GEN, ctx.gen)
+    } catch {
+      ctx.gen = 0
+    }
     // By default wait for the first prompt: the daemon's pre-started (spare)
     // background sessions boot fully but never get one, so they never take
-    // the name. A scheduled or headless run gets its prompt at once.
-    if (ctx.connectOnStart) startLoop($, ctx)
+    // the name. A scheduled or headless run gets its prompt at once. After a
+    // reload the session is already in use: take over at once.
+    if (ctx.connectOnStart || previous > 0) startLoop($, ctx)
     return next(e)
   })
 
@@ -287,9 +301,32 @@ function statusText(ctx: Ctx): string {
     .join('\n')
 }
 
+// True when a newer copy of this plugin has loaded in this session, or when
+// this copy can no longer reach the host (it was unloaded).
+async function superseded($: EngineArg, ctx: Ctx): Promise<boolean> {
+  if (!ctx.gen) return false
+  try {
+    const { value } = await $.state.get(GEN)
+    return typeof value === 'number' && value !== ctx.gen
+  } catch {
+    return true
+  }
+}
+
+// Step aside for the newer copy: close the channel, keep the identity (the new
+// copy takes it over through the lease) and stop.
+function retire(ctx: Ctx): void {
+  ctx.stopped = true
+  ctx.state = 'stopped'
+  ctx.abort?.abort()
+  ctx.beat?.cancel()
+  ctx.beat = null
+}
+
 async function channelLoop($: EngineArg, ctx: Ctx): Promise<void> {
   let attempt = 0
   while (!ctx.stopped) {
+    if (await superseded($, ctx)) return retire(ctx)
     let openedAt = 0
     try {
       ctx.state = 'registering'
@@ -489,6 +526,9 @@ function log($: EngineArg, ctx: Ctx, msg: string): void {
 }
 
 async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void> {
+  // Every frame (requests, and the hub's keep-alives every ~15 s) is a chance
+  // to notice that a reload replaced this copy.
+  if (await superseded($, ctx)) return retire(ctx)
   let event = 'message'
   const dataLines: string[] = []
   for (const raw of frame.split('\n')) {

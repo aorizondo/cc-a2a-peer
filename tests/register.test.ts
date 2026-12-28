@@ -388,3 +388,52 @@ describe('peer name', () => {
     expect(Object.keys(hub.peers)).toEqual(['cloud-me'])
   })
 })
+
+describe('plugin reload', () => {
+  // $.state in memory, shared like the host's: what copies of one session see.
+  function memState(on: On, initial: Record<string, unknown> = {}) {
+    const map = new Map<string, unknown>(Object.entries(initial))
+    on('state.get', (_, e) => {
+      const k = `${(e as any).plugin}.${(e as any).key}`
+      return { value: { value: map.get(k), version: map.has(k) ? 1 : 0 } }
+    })
+    on('state.set', (_, e) => {
+      map.set(`${(e as any).plugin}.${(e as any).key}`, (e as any).value)
+      return { value: { isSet: true, version: 1 } }
+    })
+    return map
+  }
+
+  test('after a reload the new copy connects at once', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const state = memState(on, { 'cc-a2a-peer.generation': 1 })
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+
+    expect(state.get('cc-a2a-peer.generation')).toBe(2)
+    expect(channels(hub.calls).length).toBeGreaterThan(0)
+  })
+
+  test('a copy replaced by a newer one closes its channel and stops', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const state = memState(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+    expect(state.get('cc-a2a-peer.generation')).toBe(1)
+
+    state.set('cc-a2a-peer.generation', 2) // a reload loaded a newer copy
+    const before = hub.calls.length
+    await clock.advance(10_000)
+
+    expect(hub.calls.length).toBe(before)
+    expect(hub.calls.some((c) => c.method === 'DELETE')).toBe(false)
+  })
+})

@@ -68,6 +68,11 @@ name) and uses it from then on:
   same `peerName` leaves it alone while it is fresh (it logs "in use by another
   session on this machine"), and takes it over once it is older than 3 min
   (its holder died). Two sessions never share one identity.
+- **Plugin reloads** (`/reload-plugins`, an update) start a new copy and tell
+  the old one nothing, so each copy records a generation in `$.state`: the old
+  copy sees the newer one on its next channel frame (keep-alives come every
+  ~15 s) and closes its channel; the new copy connects at once and takes over
+  the identity through the lease.
 - On exit the plugin deregisters (`DELETE /register`) so the name is free for
   the next session. `/clear` keeps the peer registered (the process goes on).
 
