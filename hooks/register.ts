@@ -44,7 +44,8 @@ type EngineArg = any
 type Task = {
   id: string
   contextId: string     // the conversation this task belongs to
-  state: 'working' | 'completed' | 'failed'
+  state: 'working' | 'completed' | 'failed' | 'canceled'
+  answeredWorking: boolean // the caller got it still `working` (the hub's inbox must be told the end)
   text: string
   updates: string[]     // what the runner wrote along the way (its interim messages)
   progress: string[]
@@ -701,6 +702,7 @@ async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unk
       // Whichever comes first: the answer, or the limit (then the caller polls).
       await Promise.race([task.done, $.clock.sleep(waitMs).catch(() => {})])
     }
+    if (task.state === 'working') task.answeredWorking = true
     return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
   }
 
@@ -711,7 +713,44 @@ async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unk
     return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
   }
 
+  if (method === 'tasks/cancel' || method === 'CancelTask') {
+    const taskId: string = rpc?.params?.id ?? rpc?.params?.taskId ?? ''
+    const task = ctx.tasks.get(taskId)
+    if (task) {
+      if (task.state === 'working') {
+        // The work itself is not stopped (a main turn runs on); the task is
+        // closed for the requester and the hub's inbox.
+        settleTask(task, 'canceled', task.updates.join('\n\n') || 'canceled by the requester')
+        announceEnd($, ctx, task)
+      }
+      return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
+    }
+    // Unknown here (an earlier session's task): report it closed, so a stale
+    // entry in the hub's task inbox can be cleared.
+    const gone = newTask(taskId, DEFAULT_CONTEXT)
+    settleTask(gone, 'canceled', 'not known to this peer (from an earlier session)')
+    return { jsonrpc: '2.0', id: rpcId, result: taskObject(gone) }
+  }
+
   return rpcError(rpcId, -32601, `method not supported: ${method}`)
+}
+
+// The hub's task inbox learns a task's state only from traffic it routes. A
+// task that answered `working` and finished later is invisible to it until
+// someone polls, so ask about it ourselves, through the hub.
+async function refreshHubInbox($: EngineArg, ctx: Ctx, t: Task): Promise<void> {
+  if (!ctx.callerToken || ctx.stopped) return
+  try {
+    const res = await $.http.fetch(`${ctx.base}/peer/${encodeURIComponent(ctx.name)}/`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.callerToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: `inbox-${t.id}`, method: 'tasks/get', params: { id: t.id } }),
+      timeoutMs: 30_000,
+    })
+    if (!res.ok) log($, ctx, `could not update the hub's inbox for ${t.id}: ${res.status} ${snippet(res.text)}`)
+  } catch (err) {
+    log($, ctx, `could not update the hub's inbox for ${t.id}: ${String(err)}`)
+  }
 }
 
 function newTask(id: string, contextId: string): Task {
@@ -719,7 +758,7 @@ function newTask(id: string, contextId: string): Task {
   const done = new Promise<void>((resolve) => {
     finish = resolve
   })
-  return { id, contextId, state: 'working', text: '', updates: [], progress: [], done, finish }
+  return { id, contextId, state: 'working', answeredWorking: false, text: '', updates: [], progress: [], done, finish }
 }
 
 // Append one message the runner wrote, skipping blanks and exact repeats (the
@@ -730,7 +769,7 @@ function addUpdate(t: Task, text: string): void {
   t.updates.push(s)
 }
 
-function settleTask(t: Task, state: 'completed' | 'failed', text: string): void {
+function settleTask(t: Task, state: 'completed' | 'failed' | 'canceled', text: string): void {
   if (t.state !== 'working') return
   t.state = state
   t.text = text
@@ -850,7 +889,9 @@ function oneLine(text: string, max: number): string {
 
 // Tell this session a task ended, and keep the status line in step.
 function announceEnd($: EngineArg, ctx: Ctx, t: Task): void {
-  uiToast($, t.state === 'completed' ? `A2A task done: ${oneLine(t.text, 100)}` : `A2A task failed: ${oneLine(t.text, 100)}`)
+  const word = t.state === 'completed' ? 'done' : t.state === 'canceled' ? 'canceled' : 'failed'
+  uiToast($, `A2A task ${word}: ${oneLine(t.text, 100)}`)
+  if (t.answeredWorking) void refreshHubInbox($, ctx, t)
   log($, ctx, `task ${t.id} ${t.state}`)
   const n = workingCount(ctx)
   uiStatus($, n ? `A2A ▸ ${n} task${n === 1 ? '' : 's'} working` : undefined)
@@ -863,7 +904,7 @@ function taskObject(t: Task): unknown {
     : t.progress.length
       ? t.progress.join('\n')
       : 'working…'
-  const body = t.state === 'completed' || t.state === 'failed' ? t.text : progressText
+  const body = t.state === 'working' ? progressText : t.text
   return {
     kind: 'task',
     id: t.id,

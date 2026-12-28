@@ -57,6 +57,12 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   switchboard chat's 60 s), up to 540 s with `configuration.blocking: true`,
   not at all with `blocking: false`. Past that it answers `working` with the
   updates so far, and `tasks/get` polls it.
+- The hub's **task inbox** learns a task's state only from traffic it routes.
+  When a task that answered `working` ends, the plugin asks about it itself
+  (`tasks/get` through `/peer/<name>/`), so the inbox shows it finished.
+  `tasks/cancel` is supported: a known task becomes `canceled`; an unknown one
+  (from an earlier session) answers `canceled`, so the panel's Cancel clears
+  stale entries.
 - The switchboard's reverse channel carries one answer per request, so updates
   reach the caller with the answer (or each `tasks/get`), not live.
 

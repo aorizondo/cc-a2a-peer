@@ -539,3 +539,42 @@ describe('connectOn auto', () => {
     expect(channels(hub.calls)[0]?.auth).toBe('ct-1')
   })
 })
+
+describe("the hub's task inbox", () => {
+  const frameOf = (rpc: object) => `event: request\ndata: ${JSON.stringify({ id: 'r1', method: 'POST', path: '/', body_b64: btoa(JSON.stringify(rpc)) })}\n\n`
+
+  test('tasks/cancel of a task from an earlier session answers canceled', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on, {}, frameOf({ jsonrpc: '2.0', id: 3, method: 'tasks/cancel', params: { id: 't-old-1' } }))
+
+    await start($)
+    await clock.settle()
+
+    expect(hub.responses[0]?.result?.id).toBe('t-old-1')
+    expect(hub.responses[0]?.result?.status?.state).toBe('canceled')
+  })
+
+  test('a task answered working is reported to the hub when it ends', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on, {}, frameOf({ jsonrpc: '2.0', id: 7, method: 'message/send', params: { message: { parts: [{ kind: 'text', text: 'long job' }] }, configuration: { blocking: false } } }))
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    on('turn.complete', (_, e) => ({ text: (e as any).answer }) as any)
+
+    await start($)
+    await clock.settle()
+    expect(hub.responses[0]?.result?.status?.state).toBe('working')
+
+    const text = hub.submitted[0] ?? ''
+    const t = $ as any
+    await t.turn.start({ text, turnId: 'T1' })
+    await t.turn.complete({ turnId: 'T1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer', category: null, explanation: null })
+    await clock.settle()
+
+    const poll = hub.calls.find((c) => c.method === 'POST' && c.path === '/peer/p1/')
+    expect(poll?.auth).toBe('ct-1')
+  })
+})
