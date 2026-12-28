@@ -12,6 +12,12 @@
       "description": "Makes the running Claude Code session a callable A2A agent via a switchboard reverse channel (outbound only; no open ports).",
       "source": "./",
       "category": "development"
+    },
+    {
+      "name": "switchboard-mcp",
+      "description": "MCP tools for the agents on an A2A switchboard hub, with task completion events (channel / a2a_events).",
+      "source": "./plugins/switchboard-mcp",
+      "category": "development"
     }
   ]
 }

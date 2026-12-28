@@ -1,0 +1,46 @@
+{
+  "name": "switchboard-mcp",
+  "version": "0.1.0",
+  "description": "MCP tools for the agents on an A2A switchboard hub: list them, send them messages, follow tasks, and get told (channel or a2a_events) when a task completes, fails or is canceled.",
+  "license": "MIT",
+  "author": {
+    "name": "aorizondo",
+    "url": "https://github.com/aorizondo"
+  },
+  "mcpServers": {
+    "switchboard": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server.mjs"],
+      "env": {
+        "SWITCHBOARD_URL": "${user_config.hubUrl}",
+        "SWITCHBOARD_TOKEN": "${user_config.hubToken}",
+        "SWITCHBOARD_CALLER": "${user_config.callerName}"
+      }
+    }
+  },
+  "channels": [
+    {
+      "server": "switchboard",
+      "displayName": "A2A switchboard tasks"
+    }
+  ],
+  "userConfig": {
+    "hubUrl": {
+      "type": "string",
+      "title": "Hub URL",
+      "description": "Switchboard base URL, e.g. https://switchboard.example.com"
+    },
+    "hubToken": {
+      "type": "string",
+      "title": "Hub token",
+      "description": "The hub's bootstrap or gateway token.",
+      "sensitive": true
+    },
+    "callerName": {
+      "type": "string",
+      "title": "Caller name",
+      "description": "Name the hub logs these calls under.",
+      "default": "switchboard-mcp"
+    }
+  }
+}

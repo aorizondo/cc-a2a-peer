@@ -6,6 +6,9 @@ works inside a cloud VM with no inbound IP. Each incoming A2A request is handled
 by a subagent spawned **in this session** — no second CLI, no Docker, no extra
 heavy process.
 
+> The same marketplace also has **switchboard-mcp** (`plugins/switchboard-mcp`):
+> MCP tools to call the hub's agents and get told when their tasks finish.
+
 ## How it works
 
 1. On session start it registers a hidden `runner` agent type and opens the
