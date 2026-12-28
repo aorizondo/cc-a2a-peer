@@ -28,6 +28,12 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   In a cloud environment set it as an environment variable / secret.
 - **`peerName`** (plugin option) — name in the relay directory / Agent Card.
   Must be unique per concurrently running session.
+- **`connectOn`** (plugin option) — `first-prompt` (default): connect when the
+  session gets its first prompt; `start`: connect as the session starts.
+  The default keeps the daemon's **pre-started background sessions** (`bg-spare`
+  processes, which boot fully but never get a prompt) from taking the name. A
+  scheduled or headless run gets its prompt at once, so it connects right away.
+  `/a2a-peer connect` connects at any time.
 
 ## Answers and progress
 
@@ -54,6 +60,11 @@ name) and uses it from then on:
   token, which the hub answers with `409` once the name holds a caller token.
 - A later session or a plugin reload on the same machine reuses the stored
   identity. If the hub no longer knows it (peer deleted), it registers afresh.
+- The stored identity is a **lease** (`token`, holding `sessionId`, `beatAt`)
+  the holder renews every 60 s. Another session on the same machine with the
+  same `peerName` leaves it alone while it is fresh (it logs "in use by another
+  session on this machine"), and takes it over once it is older than 3 min
+  (its holder died). Two sessions never share one identity.
 - On exit the plugin deregisters (`DELETE /register`) so the name is free for
   the next session. `/clear` keeps the peer registered (the process goes on).
 
@@ -76,6 +87,7 @@ Run `/a2a-peer status` first. The plugin also logs to the session
 | --- | --- |
 | `stopped: CC_A2A_RELAY_TOKEN is not set` | Set the variable and start a new session. |
 | `stopped: the hub rejected CC_A2A_RELAY_TOKEN (401)` | Use the hub's current bootstrap/gateway token (Settings). |
+| `peer name "…" is in use by another session on this machine` | Another open session (or a pre-started background one, with `connectOn: start`) holds it: close it, or set another `peerName`. |
 | `peer name "…" is held by another identity (409)` | An earlier session kept the name: delete it in the hub's Peers page, or set another `peerName`. It retries on its own. |
 | `registered "…" as pending` | Gateway token: accept the peer in the hub's Peers page. |
 | `channel error: GET /channel -> 403 …` | Usually still pending; it retries until accepted. |

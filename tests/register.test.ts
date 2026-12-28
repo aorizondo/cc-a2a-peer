@@ -3,7 +3,7 @@ import type { On } from 'claude-code'
 
 const BASE = 'https://hub.test'
 const BOOT = 'boot-token'
-const OPTIONS = { relayUrl: BASE, peerName: 'p1' }
+const OPTIONS = { relayUrl: BASE, peerName: 'p1', connectOn: 'start' }
 const KEY = `caller:${BASE}|p1`
 
 type Call = { method: string; path: string; auth: string }
@@ -32,6 +32,8 @@ function fakeHub(on: On, peers: Record<string, string> = {}, frames = '') {
   })
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'me' }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('http.fetch', (_, e) => {
     const u = new URL(e.url)
@@ -137,7 +139,7 @@ describe('registration', () => {
 
     expect(posts(hub.calls).length).toBe(1)
     expect(channels(hub.calls)[0]?.auth).toBe('ct-1')
-    expect(store.get(KEY)).toBe('ct-1')
+    expect((store.get(KEY) as any)?.token).toBe('ct-1')
   })
 
   test('without the token it says so once and stops', { options: OPTIONS }, async ($, on) => {
@@ -296,5 +298,65 @@ describe('message/send', () => {
     await clock.settle()
 
     expect(hub.responses[0]?.result?.status?.state).toBe('working')
+  })
+})
+
+describe('who holds the name on this machine', () => {
+  test('by default it connects on the first prompt, not at start', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+    expect(hub.calls.length).toBe(0)
+
+    await ($ as any).prompt.submit({ text: 'hi' })
+    await clock.settle()
+    expect(posts(hub.calls).length).toBe(1)
+    expect(channels(hub.calls)[0]?.auth).toBe('ct-1')
+  })
+
+  test('a name another live session holds is left alone', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    memStore(on, { [KEY]: { token: 'ct-other', sessionId: 'other', beatAt: 1_000_000 - 30_000 } })
+    const hub = fakeHub(on, { p1: 'ct-other' })
+
+    await start($)
+    await clock.settle()
+    await clock.advance(5000)
+
+    expect(hub.calls.length).toBe(0)
+    expect(hub.logs.filter((l) => l.includes('in use by another session on this machine')).length).toBe(1)
+  })
+
+  test('a lease left by a session that died is taken over', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    const store = memStore(on, { [KEY]: { token: 'ct-dead', sessionId: 'other', beatAt: 1_000_000 - 600_000 } })
+    const hub = fakeHub(on, { p1: 'ct-dead' })
+
+    await start($)
+    await clock.settle()
+
+    expect(posts(hub.calls).length).toBe(0)
+    expect(channels(hub.calls)[0]?.auth).toBe('ct-dead')
+    expect((store.get(KEY) as any)?.sessionId).toBe('me')
+  })
+
+  test('the holder renews its lease', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    const store = memStore(on)
+    fakeHub(on)
+
+    await start($)
+    await clock.settle()
+    const first = (store.get(KEY) as any)?.beatAt
+    await clock.advance(61_000)
+
+    expect((store.get(KEY) as any)?.beatAt).toBeGreaterThan(first)
   })
 })

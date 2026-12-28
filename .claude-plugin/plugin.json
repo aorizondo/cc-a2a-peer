@@ -1,6 +1,6 @@
 {
   "name": "cc-a2a-peer",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Makes the running Claude Code session a callable A2A agent via a switchboard reverse channel (outbound only; no open ports).",
   "license": "MIT",
   "author": {
@@ -19,6 +19,12 @@
       "title": "Peer name",
       "description": "This peer's name in the relay directory and Agent Card.",
       "default": "claude-cloud"
+    },
+    "connectOn": {
+      "type": "string",
+      "title": "Connect on",
+      "description": "first-prompt (default): connect when the session gets its first prompt, so idle pre-started background sessions never take the name; start: connect as the session starts.",
+      "default": "first-prompt"
     }
   }
 }

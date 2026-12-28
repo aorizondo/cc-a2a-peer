@@ -33,6 +33,7 @@ import type { Register } from 'claude-code'
 type Opts = {
   relayUrl?: string
   peerName?: string
+  connectOn?: string // 'first-prompt' (default) | 'start'
 }
 
 type EngineArg = any
@@ -60,6 +61,10 @@ type Ctx = {
   token: string        // bootstrap/gateway token (from env) — used only for the first registration
   callerToken: string  // returned by /register — the peer's own identity from then on
   chanSecret: string
+  sessionId: string    // this session's id: the holder recorded in the identity lease
+  connectOnStart: boolean
+  started: boolean     // the loop was started once (auto-connect happens only once)
+  beat: { cancel: () => void } | null  // lease heartbeat timer
   stopped: boolean
   running: boolean     // a channelLoop is alive
   state: 'idle' | 'registering' | 'connected' | 'retrying' | 'stopped'
@@ -85,6 +90,14 @@ type Envelope = {
 
 const MAX_B64 = 8 * 1024 * 1024
 const RUNNER = 'cc-a2a-peer:runner'
+// The stored identity is a lease: { token, sessionId, beatAt }. The holding
+// session renews beatAt every BEAT_MS; another session on this machine treats
+// a lease renewed within LEASE_MS as taken (two sessions must not share one
+// identity), and an older one as left behind by a session that died.
+const BEAT_MS = 60_000
+const LEASE_MS = 180_000
+type Lease = { token: string; sessionId: string; beatAt: number }
+
 // A channel that stayed open this long ended normally (the ~9 min stream cap):
 // reconnect without logging it as an error.
 const LONG_HOLD_MS = 60_000
@@ -97,6 +110,10 @@ export const register: Register = (on, options) => {
     token: '',
     callerToken: '',
     chanSecret: '',
+    sessionId: '',
+    connectOnStart: cfg.connectOn === 'start',
+    started: false,
+    beat: null,
     stopped: false,
     running: false,
     state: 'idle',
@@ -160,9 +177,22 @@ export const register: Register = (on, options) => {
     } catch (err) {
       $.ui.log(`[cc-a2a-peer] command.register failed: ${String(err)}`)
     }
-    startLoop($, ctx)
+    try {
+      ctx.sessionId = await $.session.id()
+    } catch {
+      /* no id: the lease then reads as nobody's */
+    }
+    // By default wait for the first prompt: the daemon's pre-started (spare)
+    // background sessions boot fully but never get one, so they never take
+    // the name. A scheduled or headless run gets its prompt at once.
+    if (ctx.connectOnStart) startLoop($, ctx)
     return next(e)
   })
+
+  on('prompt.submit', ($, e, next) => {
+    if (!ctx.started && !ctx.stopped) startLoop($, ctx)
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     const verb = e.args.trim().toLowerCase() || 'status'
@@ -203,12 +233,20 @@ export const register: Register = (on, options) => {
 function startLoop($: EngineArg, ctx: Ctx): void {
   if (ctx.running) return
   ctx.running = true
+  ctx.started = true
+  // Renew the identity lease while this session holds it.
+  ctx.beat?.cancel()
+  ctx.beat = $.clock.every(BEAT_MS, () => {
+    if (ctx.callerToken && !ctx.stopped) writeLease($, ctx, ctx.callerToken).catch(() => {})
+  })
   // At an unload or reload the engine aborts the loop's pending waits: that
   // rejection is the expected end of this copy's loop, not an error.
   channelLoop($, ctx)
     .catch(() => {})
     .finally(() => {
       ctx.running = false
+      ctx.beat?.cancel()
+      ctx.beat = null
     })
 }
 
@@ -237,6 +275,7 @@ function statusText(ctx: Ctx): string {
     `hub: ${ctx.base}`,
     `CC_A2A_RELAY_TOKEN: ${ctx.token ? 'set' : 'NOT SET'}`,
     `identity (caller_token): ${ctx.callerToken ? 'held' : 'none yet'}`,
+    !ctx.started && !ctx.stopped ? `waiting for the first prompt (or /${COMMAND} connect) to connect` : '',
     ctx.lastLog ? `last: ${ctx.lastLog}` : '',
   ]
     .filter(Boolean)
@@ -280,10 +319,33 @@ function storeKey(ctx: Ctx): string {
   return `caller:${ctx.base}|${ctx.name}`
 }
 
+async function readLease($: EngineArg, ctx: Ctx): Promise<Lease | null> {
+  try {
+    const v = await $.store.get(storeKey(ctx))
+    if (typeof v === 'string' && v) return { token: v, sessionId: '', beatAt: 0 } // v0.2.1-0.2.2 format
+    if (v && typeof v === 'object' && typeof (v as any).token === 'string' && (v as any).token) {
+      const l = v as any
+      return { token: l.token, sessionId: String(l.sessionId ?? ''), beatAt: Number(l.beatAt ?? 0) }
+    }
+  } catch {
+    /* no stored identity */
+  }
+  return null
+}
+
+async function writeLease($: EngineArg, ctx: Ctx, token: string): Promise<void> {
+  const lease: Lease = { token, sessionId: ctx.sessionId, beatAt: await $.clock.now() }
+  await $.store.set(storeKey(ctx), lease)
+}
+
+// Drop this session's identity; the stored lease goes too when it holds the
+// same token (the hub no longer honours it, or this session freed the name).
 async function forgetCallerToken($: EngineArg, ctx: Ctx): Promise<void> {
+  const dropped = ctx.callerToken
   ctx.callerToken = ''
   try {
-    await $.store.delete(storeKey(ctx))
+    const l = await readLease($, ctx)
+    if (l && (l.token === dropped || l.sessionId === ctx.sessionId)) await $.store.delete(storeKey(ctx))
   } catch {
     /* the store is a cache of the identity; the hub is the source of truth */
   }
@@ -301,11 +363,17 @@ async function registerPeer($: EngineArg, ctx: Ctx): Promise<void> {
   const body = JSON.stringify({ name: ctx.name, url, card })
 
   if (!ctx.callerToken) {
-    try {
-      const stored = await $.store.get(storeKey(ctx))
-      if (typeof stored === 'string' && stored) ctx.callerToken = stored
-    } catch {
-      /* no stored identity */
+    const lease = await readLease($, ctx)
+    if (lease) {
+      const age = (await $.clock.now()) - lease.beatAt
+      if (lease.sessionId && lease.sessionId !== ctx.sessionId && age < LEASE_MS) {
+        // Another live session on this machine holds this name: sharing one
+        // identity would make the two fight over the channel.
+        throw new Error(
+          `peer name "${ctx.name}" is in use by another session on this machine; close it, or set a different peerName here`,
+        )
+      }
+      ctx.callerToken = lease.token // ours from before a reload, or left by a session that died
     }
   }
 
@@ -315,7 +383,10 @@ async function registerPeer($: EngineArg, ctx: Ctx): Promise<void> {
       headers: { authorization: `Bearer ${ctx.callerToken}`, 'content-type': 'application/json' },
       body,
     })
-    if (res.ok) return
+    if (res.ok) {
+      await writeLease($, ctx, ctx.callerToken).catch(() => {})
+      return
+    }
     if (res.status === 401 || res.status === 404) {
       // The hub no longer knows this identity (deleted by an admin, or the
       // store outlived the hub's state): register afresh below.
@@ -362,7 +433,7 @@ async function registerPeer($: EngineArg, ctx: Ctx): Promise<void> {
   if (parsed.state === 'pending') log($, ctx, `registered "${ctx.name}" as pending: accept it in the hub's Peers page`)
   else log($, ctx, `registered "${ctx.name}"`)
   try {
-    await $.store.set(storeKey(ctx), ct)
+    await writeLease($, ctx, ct)
   } catch (err) {
     log($, ctx, `could not keep the caller token: ${String(err)}`)
   }
