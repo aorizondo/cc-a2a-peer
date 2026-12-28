@@ -29,6 +29,20 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
 - **`peerName`** (plugin option) — name in the relay directory / Agent Card.
   Must be unique per concurrently running session.
 
+## Answers and progress
+
+- `message/send` starts the task and **waits for the answer**: up to 50 s by
+  default (under the switchboard chat's 60 s, so its bubble shows the reply),
+  up to 540 s with `configuration.blocking: true`, not at all with
+  `blocking: false`. It returns the task `completed` with the answer, or still
+  `working`; then `tasks/get` polls it (progress = the tools the runner used).
+- In **this** session the task runs as a background subagent (no new session
+  opens). It shows a toast when a task arrives and when it ends, and the status
+  line shows the tool the runner is using.
+- The switchboard's reverse channel carries one answer per request, so live
+  progress to the caller is by polling `tasks/get`; true streaming would need a
+  patched hub.
+
 ## Identity and reconnects
 
 On its first registration the hub returns a per-peer `caller_token` (shown

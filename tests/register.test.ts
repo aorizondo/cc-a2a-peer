@@ -11,9 +11,11 @@ type Call = { method: string; path: string; auth: string }
 // An in-memory hub with the switchboard's rules (bacnh85/a2a-switchboard
 // src/peers.rs): a shared-token POST on a name that holds a caller_token is
 // 409; PATCH, DELETE and the channel take only the peer's own caller_token.
-function fakeHub(on: On, peers: Record<string, string> = {}) {
+function fakeHub(on: On, peers: Record<string, string> = {}, frames = '') {
   const calls: Call[] = []
   const logs: string[] = []
+  const responses: any[] = []
+  const toasts: string[] = []
   let minted = 0
   const reply = (status: number, body: unknown = {}) => ({
     value: { status, ok: status >= 200 && status < 300, headers: {}, text: JSON.stringify(body) },
@@ -24,6 +26,11 @@ function fakeHub(on: On, peers: Record<string, string> = {}) {
     logs.push(e.text)
     return { value: undefined }
   })
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('http.fetch', (_, e) => {
@@ -33,6 +40,10 @@ function fakeHub(on: On, peers: Record<string, string> = {}) {
     calls.push({ method, path: u.pathname, auth })
     const body = e.init?.body ? JSON.parse(String(e.init.body)) : {}
 
+    if (u.pathname.startsWith('/channel/response/')) {
+      responses.push(JSON.parse(atob(body.body_b64)))
+      return reply(200)
+    }
     if (u.pathname === '/register' && method === 'POST') {
       if (auth !== BOOT) return reply(401)
       if (peers[body.name]) return reply(409, { error: 'peer name already registered by another identity' })
@@ -55,11 +66,11 @@ function fakeHub(on: On, peers: Record<string, string> = {}) {
       const name = u.searchParams.get('name') ?? ''
       if (!peers[name] || peers[name] !== auth) return reply(401, { error: 'unauthorized' })
       // The stream ends right away, as the ~9 min cap would end it.
-      return { value: { status: 200, ok: true, headers: {}, text: 'event: hello\ndata: secret\n\n' } }
+      return { value: { status: 200, ok: true, headers: {}, text: 'event: hello\ndata: secret\n\n' + frames } }
     }
     return reply(404)
   })
-  return { calls, logs, peers }
+  return { calls, logs, peers, responses, toasts }
 }
 
 // The plugin's own store, in memory, so a test can read what the plugin kept.
@@ -246,5 +257,44 @@ describe('/a2a-peer command', () => {
     expect(text).toContain('deregistered')
     expect(hub.peers.p1).toBeUndefined()
     expect(hub.calls.length).toBe(before)
+  })
+})
+
+describe('message/send', () => {
+  // One request frame on the channel, as the hub delivers it. (A test hook on
+  // agent.spawn cannot start a real subagent, so the wait-for-the-answer path
+  // is covered by the live run in the README, not here.)
+  const sendFrame = (config?: object) => {
+    const rpc = { jsonrpc: '2.0', id: 7, method: 'message/send', params: { message: { parts: [{ kind: 'text', text: 'hola' }] }, ...(config ? { configuration: config } : {}) } }
+    return `event: request\ndata: ${JSON.stringify({ id: 'r1', method: 'POST', path: '/', body_b64: btoa(JSON.stringify(rpc)) })}\n\n`
+  }
+
+  test('a failed spawn answers at once, without waiting out the limit', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on, {}, sendFrame())
+    on('agent.spawn', () => ({ deny: 'no agents here' }))
+
+    await start($)
+    await clock.settle()
+
+    expect(hub.responses[0]?.result?.status?.state).toBe('failed')
+    // This session is told about the task too.
+    expect(hub.toasts.some((t) => t.startsWith('A2A task received: hola'))).toBe(true)
+    expect(hub.toasts.some((t) => t.startsWith('A2A task failed'))).toBe(true)
+  })
+
+  test('blocking: false answers working at once', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on, {}, sendFrame({ blocking: false }))
+    on('agent.spawn', () => ({ model: 'haiku', agentId: 'a1' }))
+
+    await start($)
+    await clock.settle()
+
+    expect(hub.responses[0]?.result?.status?.state).toBe('working')
   })
 })

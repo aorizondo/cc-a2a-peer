@@ -8,9 +8,11 @@ import type { Register } from 'claude-code'
  * incoming A2A request is handled by a subagent spawned IN THIS SESSION
  * (no second CLI, no Docker), and the answer is posted back over the channel.
  *
- * PROGRESS MODEL: polling (no streaming needed from the hub).
- *   - `message/send` creates a Task, starts the subagent, and returns the Task
- *     in state `working` immediately (does NOT block to completion).
+ * PROGRESS MODEL: wait with a limit, then polling (no streaming needed from the hub).
+ *   - `message/send` creates a Task, starts the subagent and waits for it: up
+ *     to 50 s by default (under the switchboard chat's 60 s), up to 540 s with
+ *     `configuration.blocking: true`, not at all with `blocking: false`. It
+ *     returns the Task `completed` with the answer, or still `working`.
  *   - `tasks/get` returns the Task's current state and progress; when the
  *     subagent finishes it is `completed` with the result.
  *   Each poll is an independent request the one-shot reverse channel supports.
@@ -40,7 +42,17 @@ type Task = {
   state: 'working' | 'completed' | 'failed'
   text: string
   progress: string[]
+  done: Promise<void>   // resolves when the task leaves `working`
+  finish: () => void
 }
+
+// How long message/send waits for the answer before returning the task still
+// `working` (the caller then polls tasks/get). The default stays under the
+// switchboard chat's 60 s fanout, so its bubble shows the answer; `blocking:
+// true` waits up to just under the hub's 600 s proxy timeout; `blocking: false`
+// answers at once.
+const WAIT_DEFAULT_MS = 50_000
+const WAIT_BLOCKING_MS = 540_000
 
 type Ctx = {
   base: string
@@ -103,8 +115,8 @@ export const register: Register = (on, options) => {
         ctx.agentToTask.delete(id)
         const t = ctx.tasks.get(taskId)
         if (t) {
-          t.state = 'completed'
-          t.text = e.answer ?? ''
+          settleTask(t, 'completed', e.answer ?? '')
+          announceEnd($, ctx, t)
         }
       }
     }
@@ -119,6 +131,8 @@ export const register: Register = (on, options) => {
       if (taskId) {
         const t = ctx.tasks.get(taskId)
         if (t && t.progress.length < 200) t.progress.push(`· ${String(e.tool)}`)
+        // Show it in this session too: the runner works in the background.
+        if (t) $.ui.status(`A2A ▸ ${String(e.tool)} (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
       }
     }
     return next(e)
@@ -425,7 +439,7 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
   }
   if (!env.body_b64 || env.body_b64.length > MAX_B64) return
 
-  const answer = handleRequest($, ctx, env)
+  const answer = await handleRequest($, ctx, env)
   const bodyText = JSON.stringify(answer)
   const res = await $.http.fetch(`${ctx.base}/channel/response/${env.id}?name=${encodeURIComponent(ctx.name)}`, {
     method: 'POST',
@@ -441,8 +455,9 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
   if (!res.ok) log($, ctx, `POST /channel/response -> ${res.status} ${snippet(res.text)}`)
 }
 
-// Route the A2A JSON-RPC request. message/send starts a task; tasks/get polls.
-function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): unknown {
+// Route the A2A JSON-RPC request. message/send starts a task and waits for it
+// up to a limit (see WAIT_DEFAULT_MS); tasks/get polls.
+async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unknown> {
   let rpc: any = null
   try {
     rpc = JSON.parse(b64decode(env.body_b64))
@@ -461,10 +476,18 @@ function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): unknown {
       .trim()
     if (!prompt) return rpcError(rpcId, -32602, 'no text in message')
     const taskId = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
-    const task: Task = { id: taskId, state: 'working', text: '', progress: [] }
+    const task = newTask(taskId)
     ctx.tasks.set(taskId, task)
-    // Start the work; do NOT await — the caller polls tasks/get.
+    $.ui.toast(`A2A task received: ${oneLine(prompt, 100)}`)
+    $.ui.status(`A2A ▸ starting (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
+    log($, ctx, `task ${taskId} received: ${oneLine(prompt, 200)}`)
     void startTask($, ctx, taskId, prompt)
+    const blocking = rpc?.params?.configuration?.blocking
+    const waitMs = blocking === false ? 0 : blocking === true ? WAIT_BLOCKING_MS : WAIT_DEFAULT_MS
+    if (waitMs > 0) {
+      // Whichever comes first: the answer, or the limit (then the caller polls).
+      await Promise.race([task.done, $.clock.sleep(waitMs).catch(() => {})])
+    }
     return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
   }
 
@@ -478,14 +501,29 @@ function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): unknown {
   return rpcError(rpcId, -32601, `method not supported: ${method}`)
 }
 
+function newTask(id: string): Task {
+  let finish = () => {}
+  const done = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  return { id, state: 'working', text: '', progress: [], done, finish }
+}
+
+function settleTask(t: Task, state: 'completed' | 'failed', text: string): void {
+  if (t.state !== 'working') return
+  t.state = state
+  t.text = text
+  t.finish()
+}
+
 async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string): Promise<void> {
   try {
     const spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
     if (spawned.deny || !spawned.agentId) {
       const t = ctx.tasks.get(taskId)
       if (t) {
-        t.state = 'failed'
-        t.text = `error: ${spawned.deny ?? 'spawn failed'}`
+        settleTask(t, 'failed', `error: ${spawned.deny ?? 'spawn failed'}`)
+        announceEnd($, ctx, t)
       }
       return
     }
@@ -493,10 +531,29 @@ async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string)
   } catch (err) {
     const t = ctx.tasks.get(taskId)
     if (t) {
-      t.state = 'failed'
-      t.text = `error: ${String(err)}`
+      settleTask(t, 'failed', `error: ${String(err)}`)
+      announceEnd($, ctx, t)
     }
   }
+}
+
+function workingCount(ctx: Ctx): number {
+  let n = 0
+  for (const t of ctx.tasks.values()) if (t.state === 'working') n++
+  return n
+}
+
+function oneLine(text: string, max: number): string {
+  const s = text.replace(/\s+/g, ' ').trim()
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s
+}
+
+// Tell this session a task ended, and keep the status line in step.
+function announceEnd($: EngineArg, ctx: Ctx, t: Task): void {
+  $.ui.toast(t.state === 'completed' ? `A2A task done: ${oneLine(t.text, 100)}` : `A2A task failed: ${oneLine(t.text, 100)}`)
+  log($, ctx, `task ${t.id} ${t.state}`)
+  const n = workingCount(ctx)
+  $.ui.status(n ? `A2A ▸ ${n} task${n === 1 ? '' : 's'} working` : undefined)
 }
 
 // Minimal A2A 1.0 Task. TODO: confirm exact shape against a2a-cli.
