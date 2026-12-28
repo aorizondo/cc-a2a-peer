@@ -35,7 +35,7 @@ import type { Register } from 'claude-code'
 type Opts = {
   relayUrl?: string
   peerName?: string
-  connectOn?: string // 'first-prompt' (default) | 'start'
+  connectOn?: string // 'auto' (default) | 'start' | 'first-prompt'
   runIn?: string     // 'main' (default) | 'subagent'
 }
 
@@ -123,7 +123,7 @@ export const register: Register = (on, options) => {
     callerToken: '',
     chanSecret: '',
     sessionId: '',
-    connectOnStart: cfg.connectOn === 'start',
+    connectOnStart: cfg.connectOn === 'start', // 'auto' is decided at session.start
     gen: 0,
     started: false,
     beat: null,
@@ -251,11 +251,16 @@ export const register: Register = (on, options) => {
     } catch {
       ctx.gen = 0
     }
-    // By default wait for the first prompt: the daemon's pre-started (spare)
-    // background sessions boot fully but never get one, so they never take
-    // the name. A scheduled or headless run gets its prompt at once. After a
-    // reload, take over at once only if the replaced copy was connected (a
-    // spare's plugin is reloaded too on an update, and must stay idle).
+    // connectOn 'auto' (default): connect at start, except in a background
+    // session (CLAUDE_CODE_SESSION_KIND=bg), which waits for its first prompt:
+    // the daemon's pre-started spares are such sessions, boot fully and never
+    // get one, so they never take the name. After a reload, take over at once
+    // only if the replaced copy was connected (a spare's plugin is reloaded too).
+    const mode = cfg.connectOn === 'start' || cfg.connectOn === 'first-prompt' ? cfg.connectOn : 'auto'
+    if (mode === 'auto') {
+      const kind = ((await $.env.get('CLAUDE_CODE_SESSION_KIND')) || '').trim()
+      ctx.connectOnStart = kind !== 'bg'
+    }
     if (ctx.connectOnStart || wasActive) startLoop($, ctx)
     return next(e)
   })

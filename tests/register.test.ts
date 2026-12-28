@@ -306,8 +306,8 @@ describe('message/send', () => {
 })
 
 describe('who holds the name on this machine', () => {
-  test('by default it connects on the first prompt, not at start', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
-    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+  test('a background (spare) session connects on its first prompt, not at start', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT, CLAUDE_CODE_SESSION_KIND: 'bg' })
     memStore(on)
     const clock = mock.clock(on)
     const hub = fakeHub(on)
@@ -423,7 +423,7 @@ describe('plugin reload', () => {
   })
 
   test('a reload inside an idle (spare) session does not connect it', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
-    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT, CLAUDE_CODE_SESSION_KIND: 'bg' })
     memStore(on)
     memState(on, { 'cc-a2a-peer.generation': 1 })
     const clock = mock.clock(on)
@@ -522,5 +522,20 @@ describe('requests in the main conversation (default)', () => {
 
     expect(hub.responses.length).toBe(0)
     expect(hub.toasts.length).toBe(0)
+  })
+})
+
+describe('connectOn auto', () => {
+  test('an interactive session connects as it starts', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+
+    expect(posts(hub.calls).length).toBe(1)
+    expect(channels(hub.calls)[0]?.auth).toBe('ct-1')
   })
 })

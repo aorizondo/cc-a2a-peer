@@ -33,12 +33,12 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
   environment variable, when set, overrides the option.
 - **`runIn`** (plugin option) — `main` (default) or `subagent`: where requests
   run (see below).
-- **`connectOn`** (plugin option) — `first-prompt` (default): connect when the
-  session gets its first prompt; `start`: connect as the session starts.
-  The default keeps the daemon's **pre-started background sessions** (`bg-spare`
-  processes, which boot fully but never get a prompt) from taking the name. A
-  scheduled or headless run gets its prompt at once, so it connects right away.
-  `/a2a-peer connect` connects at any time.
+- **`connectOn`** (plugin option) — `auto` (default): connect as the session
+  starts, except in a background session (`CLAUDE_CODE_SESSION_KIND=bg`), which
+  connects on its first prompt. The daemon's **pre-started background sessions**
+  (`bg-spare` processes) boot fully but never get a prompt, so they never take
+  the name; interactive, headless and scheduled cloud sessions connect at once.
+  `start` / `first-prompt` force either way. `/a2a-peer connect` connects at any time.
 
 ## Where requests run, answers and progress
 
