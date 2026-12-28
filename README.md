@@ -19,12 +19,55 @@ Wire format ported from `bacnh85/pi-extensions` `ChannelClient`.
 
 ## Config
 
-- **`relayUrl`** — relay base URL. Ships with a localhost default for testing;
-  set the real hub via `/config` or a per-environment value. The real private
-  host is **not** committed here.
-- **`relayToken`** — Bearer token, marked secret (hidden from `/config`). In a
-  cloud environment set it as an environment variable / network secret.
-- **`peerName`** — name in the relay directory / Agent Card.
+- **`relayUrl`** (plugin option) — relay base URL. Ships with a localhost
+  default for testing, so it must be set to the real hub (`/config`, or the
+  plugin's options in settings). The real private host is **not** committed here.
+- **`CC_A2A_RELAY_TOKEN`** (environment variable) — the hub's **bootstrap**
+  token (peer auto-accepted) or **gateway** token (peer pending until an admin
+  accepts it in the hub's Peers page). Used only for the first registration.
+  In a cloud environment set it as an environment variable / secret.
+- **`peerName`** (plugin option) — name in the relay directory / Agent Card.
+  Must be unique per concurrently running session.
+
+## Identity and reconnects
+
+On its first registration the hub returns a per-peer `caller_token` (shown
+only once). The plugin keeps it in its own store (`$.store`, per hub + peer
+name) and uses it from then on:
+
+- Every reconnect (the channel stream ends after ~9 min) refreshes the entry
+  with `PATCH /register` + `caller_token`. It never re-POSTs with the shared
+  token, which the hub answers with `409` once the name holds a caller token.
+- A later session or a plugin reload on the same machine reuses the stored
+  identity. If the hub no longer knows it (peer deleted), it registers afresh.
+- On exit the plugin deregisters (`DELETE /register`) so the name is free for
+  the next session. `/clear` keeps the peer registered (the process goes on).
+
+## Command
+
+The plugin registers on its own at session start. `/a2a-peer` drives it by hand:
+
+- `/a2a-peer` or `/a2a-peer status` — hub, name, whether the token is set, whether
+  an identity is held, the state (`registering`, `connected`, `retrying`,
+  `stopped`) and the last message.
+- `/a2a-peer connect` — (re)start after a stop, re-reading `CC_A2A_RELAY_TOKEN`.
+- `/a2a-peer disconnect` — close the channel and deregister from the hub.
+
+## Troubleshooting
+
+Run `/a2a-peer status` first. The plugin also logs to the session
+(`[cc-a2a-peer] …`), each message once:
+
+| Log | Meaning |
+| --- | --- |
+| `stopped: CC_A2A_RELAY_TOKEN is not set` | Set the variable and start a new session. |
+| `stopped: the hub rejected CC_A2A_RELAY_TOKEN (401)` | Use the hub's current bootstrap/gateway token (Settings). |
+| `peer name "…" is held by another identity (409)` | An earlier session kept the name: delete it in the hub's Peers page, or set another `peerName`. It retries on its own. |
+| `registered "…" as pending` | Gateway token: accept the peer in the hub's Peers page. |
+| `channel error: GET /channel -> 403 …` | Usually still pending; it retries until accepted. |
+| `stopped: peer "…" is revoked` | An admin revoked it; restore it in the hub. |
+| `/a2a-peer` is unknown | The plugin is not loaded in this session (install/enable it, then start a new session). |
+| state `retrying`, hub `http://127.0.0.1:8080` | `relayUrl` still has the localhost default: set the hub URL. |
 
 ## Install (account plugin → syncs to cloud sessions)
 
@@ -37,10 +80,17 @@ Enabled on the account, it syncs into cloud sessions automatically
 (`CLAUDE_CODE_SYNC_PLUGINS`), so scheduled-task sessions get it with no
 per-session step.
 
-## Status — first draft, not yet verified
+## Status
 
-- [ ] Type-check with the laid types (`tsc -p`).
+- [x] Type-check with the engine's types (`tsc`, strict).
+- [x] Registration, reconnect, stored identity, 409/401 handling and
+      deregistration covered by `tests/register.test.ts` against an in-memory
+      hub with the switchboard's rules (`claude plugin test .`).
+- [x] Live run in a real Claude Code session (2.1.352, `--plugin-dir`) against
+      a local hub speaking the switchboard contract: register → channel →
+      `message/send` (task `working`) → runner subagent → `tasks/get`
+      (`completed`) → `DELETE /register` on exit.
 - [ ] Confirm the A2A 1.0 result shape `a2a-cli` expects (message vs task).
-- [ ] Live test against a deployed relay (register → request → response).
+- [ ] Live test against the deployed switchboard.
 - [ ] Verify the background loop survives session idle and keeps the cloud VM
       awake (the one open feasibility question).

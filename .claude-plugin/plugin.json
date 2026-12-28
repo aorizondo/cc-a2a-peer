@@ -1,6 +1,6 @@
 {
   "name": "cc-a2a-peer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Makes the running Claude Code session a callable A2A agent via a switchboard reverse channel (outbound only; no open ports).",
   "license": "MIT",
   "author": {

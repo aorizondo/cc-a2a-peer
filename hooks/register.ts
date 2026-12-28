@@ -18,6 +18,10 @@ import type { Register } from 'claude-code'
  * Reverse-channel contract (bacnh85/a2a-switchboard, verified 2026-12-28):
  *   - POST /register  Bearer <token>  {name, url (non-loopback), card}
  *       -> returns { caller_token }  (use it for the channel, NOT the bootstrap)
+ *       A shared-token POST on a name that already holds a caller_token -> 409.
+ *   - PATCH /register  Bearer <caller_token>  {name, url, card}  (refresh on reconnect;
+ *       401 unknown token, 403 revoked)
+ *   - DELETE /register?name=<name>  Bearer <caller_token>  (on exit)
  *   - GET  /channel?name=<name>   Bearer <caller_token>  (SSE)
  *       event hello  -> data = chan_secret ; event request -> envelope ; ping
  *   - POST /channel/response/<id>?name=<name>  Bearer <caller_token>
@@ -41,13 +45,22 @@ type Task = {
 type Ctx = {
   base: string
   name: string
-  token: string        // bootstrap/gateway token (from env) — used only to register
-  callerToken: string  // returned by /register — used for the channel
+  token: string        // bootstrap/gateway token (from env) — used only for the first registration
+  callerToken: string  // returned by /register — the peer's own identity from then on
   chanSecret: string
   stopped: boolean
+  running: boolean     // a channelLoop is alive
+  state: 'idle' | 'registering' | 'connected' | 'retrying' | 'stopped'
+  abort: AbortController | null  // cancels the open channel (disconnect)
+  lastLog: string
   tasks: Map<string, Task>
   agentToTask: Map<string, string>
 }
+
+const COMMAND = 'a2a-peer'
+
+// A registration problem retrying cannot fix (missing/invalid token, revoked peer).
+class Fatal extends Error {}
 
 type Envelope = {
   id: string
@@ -60,6 +73,9 @@ type Envelope = {
 
 const MAX_B64 = 8 * 1024 * 1024
 const RUNNER = 'cc-a2a-peer:runner'
+// A channel that stayed open this long ended normally (the ~9 min stream cap):
+// reconnect without logging it as an error.
+const LONG_HOLD_MS = 60_000
 
 export const register: Register = (on, options) => {
   const cfg = (options ?? {}) as Opts
@@ -70,6 +86,10 @@ export const register: Register = (on, options) => {
     callerToken: '',
     chanSecret: '',
     stopped: false,
+    running: false,
+    state: 'idle',
+    abort: null,
+    lastLog: '',
     tasks: new Map(),
     agentToTask: new Map(),
   }
@@ -116,54 +136,231 @@ export const register: Register = (on, options) => {
     } catch (err) {
       $.ui.log(`[cc-a2a-peer] agent.register failed: ${String(err)}`)
     }
-    void channelLoop($, ctx)
+    try {
+      await $.command.register({
+        name: COMMAND,
+        description: 'A2A peer: status, connect or disconnect this session on the hub',
+        argumentHint: '[status|connect|disconnect]',
+        immediate: true,
+      })
+    } catch (err) {
+      $.ui.log(`[cc-a2a-peer] command.register failed: ${String(err)}`)
+    }
+    startLoop($, ctx)
     return next(e)
   })
 
-  on('session.end', ($, e, next) => {
+  on('command.run', { command: COMMAND }, async ($, e) => {
+    const verb = e.args.trim().toLowerCase() || 'status'
+    if (verb === 'connect') {
+      // Re-read the token: it may have been fixed since the session started.
+      ctx.token = (await $.env.get('CC_A2A_RELAY_TOKEN')) || ''
+      ctx.stopped = false
+      ctx.lastLog = ''
+      if (ctx.running) return { text: `Already ${ctx.state}.\n${statusText(ctx)}` }
+      startLoop($, ctx)
+      return { text: `Connecting "${ctx.name}" to ${ctx.base}… run /${COMMAND} to see the state.` }
+    }
+    if (verb === 'disconnect') {
+      ctx.stopped = true
+      ctx.abort?.abort()
+      const freed = await deregister($, ctx, 3000)
+      ctx.state = 'stopped'
+      return { text: freed ? `Disconnected and deregistered "${ctx.name}".` : `Disconnected "${ctx.name}".` }
+    }
+    if (verb === 'status') return { text: statusText(ctx) }
+    return { text: `Usage: /${COMMAND} [status|connect|disconnect]` }
+  }).catch(() => ({ text: `/${COMMAND} failed; run /${COMMAND} status` }))
+
+  // Free the name on the way out, so the next session can register it. Exits
+  // share one short wall-clock bound, so the DELETE gets what is left of it.
+  on('session.end', async ($, e, next) => {
+    // A /clear ends the conversation but the process goes on, and no
+    // session.start follows: keep the channel up instead of going dark.
+    if (e.reason === 'clear') return next(e)
     ctx.stopped = true
+    ctx.abort?.abort()
+    const left = Number((next as any).budget?.remainingMs ?? 2000)
+    await deregister($, ctx, Math.max(300, Math.min(3000, left - 250)))
     return next(e)
   })
+}
+
+function startLoop($: EngineArg, ctx: Ctx): void {
+  if (ctx.running) return
+  ctx.running = true
+  // At an unload or reload the engine aborts the loop's pending waits: that
+  // rejection is the expected end of this copy's loop, not an error.
+  channelLoop($, ctx)
+    .catch(() => {})
+    .finally(() => {
+      ctx.running = false
+    })
+}
+
+// DELETE /register with the peer's own token; true when the name is now free.
+async function deregister($: EngineArg, ctx: Ctx, timeoutMs: number): Promise<boolean> {
+  if (!ctx.callerToken) return false
+  try {
+    const res = await $.http.fetch(
+      `${ctx.base}/register?name=${encodeURIComponent(ctx.name)}`,
+      { method: 'DELETE', headers: { authorization: `Bearer ${ctx.callerToken}` }, timeoutMs },
+    )
+    // 404: already gone (deleted by an admin) — nothing left to free either way.
+    if (res.ok || res.status === 404) {
+      await forgetCallerToken($, ctx)
+      return true
+    }
+  } catch {
+    /* best effort: a stale entry is cleared by the next registration's PATCH/401 path */
+  }
+  return false
+}
+
+function statusText(ctx: Ctx): string {
+  return [
+    `A2A peer "${ctx.name}" — ${ctx.state}`,
+    `hub: ${ctx.base}`,
+    `CC_A2A_RELAY_TOKEN: ${ctx.token ? 'set' : 'NOT SET'}`,
+    `identity (caller_token): ${ctx.callerToken ? 'held' : 'none yet'}`,
+    ctx.lastLog ? `last: ${ctx.lastLog}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 async function channelLoop($: EngineArg, ctx: Ctx): Promise<void> {
   let attempt = 0
   while (!ctx.stopped) {
+    let openedAt = 0
     try {
+      ctx.state = 'registering'
       await registerPeer($, ctx)
-      attempt = 0
+      openedAt = await $.clock.now()
       await holdChannel($, ctx)
+      attempt = 0
     } catch (err) {
-      $.ui.log(`[cc-a2a-peer] channel error: ${String(err)}`)
+      if (err instanceof Fatal) {
+        ctx.state = 'stopped'
+        log($, ctx, `stopped: ${err.message}`)
+        return
+      }
+      if (ctx.stopped) break
+      // A channel that held for a while and then dropped (the stream's time cap,
+      // a proxy idle timeout) is a normal reconnect, not an error.
+      const held = openedAt ? (await $.clock.now()) - openedAt : 0
+      if (held >= LONG_HOLD_MS) attempt = 0
+      else log($, ctx, `channel error: ${String((err as Error)?.message ?? err)}`)
     }
     if (ctx.stopped) break
+    ctx.state = 'retrying'
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt++, 5))
     await $.clock.sleep(delay)
   }
+  ctx.state = 'stopped'
 }
 
-// Register the peer and capture the caller_token the channel requires.
+// One store key per hub + peer name: a later session (or a reload) on this
+// machine keeps the same identity instead of colliding with its own old entry.
+function storeKey(ctx: Ctx): string {
+  return `caller:${ctx.base}|${ctx.name}`
+}
+
+async function forgetCallerToken($: EngineArg, ctx: Ctx): Promise<void> {
+  ctx.callerToken = ''
+  try {
+    await $.store.delete(storeKey(ctx))
+  } catch {
+    /* the store is a cache of the identity; the hub is the source of truth */
+  }
+}
+
+// Ensure this peer is registered and ctx.callerToken holds its own token.
+//   - Known identity (this run, or stored by an earlier session/reload):
+//     PATCH /register with the caller_token. Never re-POST with the shared
+//     token: the hub answers 409 once the name holds a caller_token.
+//   - Otherwise: POST /register with the bootstrap/gateway token and keep the
+//     caller_token it returns (shown only once).
 async function registerPeer($: EngineArg, ctx: Ctx): Promise<void> {
   const url = `${ctx.base}/peer/${ctx.name}/` // non-loopback metadata; we use the channel
   const card = { name: ctx.name, description: 'Claude Code session via reverse channel.', url }
+  const body = JSON.stringify({ name: ctx.name, url, card })
+
+  if (!ctx.callerToken) {
+    try {
+      const stored = await $.store.get(storeKey(ctx))
+      if (typeof stored === 'string' && stored) ctx.callerToken = stored
+    } catch {
+      /* no stored identity */
+    }
+  }
+
+  if (ctx.callerToken) {
+    const res = await $.http.fetch(`${ctx.base}/register`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${ctx.callerToken}`, 'content-type': 'application/json' },
+      body,
+    })
+    if (res.ok) return
+    if (res.status === 401 || res.status === 404) {
+      // The hub no longer knows this identity (deleted by an admin, or the
+      // store outlived the hub's state): register afresh below.
+      await forgetCallerToken($, ctx)
+    } else if (res.status === 403) {
+      throw new Fatal(`peer "${ctx.name}" is revoked on the hub; an admin must restore it`)
+    } else {
+      throw new Error(`PATCH /register -> ${res.status} ${snippet(res.text)}`)
+    }
+  }
+
+  if (!ctx.token) {
+    throw new Fatal('CC_A2A_RELAY_TOKEN is not set (the hub bootstrap or gateway token)')
+  }
   const res = await $.http.fetch(`${ctx.base}/register`, {
     method: 'POST',
     headers: { authorization: `Bearer ${ctx.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: ctx.name, url, card }),
+    body,
   })
+  if (res.status === 401) {
+    throw new Fatal('the hub rejected CC_A2A_RELAY_TOKEN (401): use its current bootstrap or gateway token')
+  }
+  if (res.status === 409) {
+    // Another identity holds the name (typically an earlier session that ended
+    // without deregistering). Keep retrying with backoff: it frees once an
+    // admin deletes it, or that holder deregisters.
+    throw new Error(
+      `peer name "${ctx.name}" is held by another identity (409): delete it in the hub's Peers page or set a different peerName`,
+    )
+  }
+  if (!res.ok) throw new Error(`POST /register -> ${res.status} ${snippet(res.text)}`)
   let parsed: any = {}
   try {
-    parsed = JSON.parse(res.text ?? '{}')
+    parsed = JSON.parse(res.text || '{}')
   } catch {
-    /* ignore */
+    /* handled below */
   }
-  ctx.callerToken = parsed.caller_token || ctx.token
+  const ct = typeof parsed.caller_token === 'string' ? parsed.caller_token : ''
+  if (!ct) {
+    // Never fall back to the shared token: the channel requires the peer's own.
+    throw new Error(`POST /register -> ${res.status} without a caller_token`)
+  }
+  ctx.callerToken = ct
+  if (parsed.state === 'pending') log($, ctx, `registered "${ctx.name}" as pending: accept it in the hub's Peers page`)
+  else log($, ctx, `registered "${ctx.name}"`)
+  try {
+    await $.store.set(storeKey(ctx), ct)
+  } catch (err) {
+    log($, ctx, `could not keep the caller token: ${String(err)}`)
+  }
 }
 
 async function holdChannel($: EngineArg, ctx: Ctx): Promise<void> {
+  ctx.chanSecret = ''
+  ctx.abort = new AbortController()
   const feed = $.http.stream(
     `${ctx.base}/channel?name=${encodeURIComponent(ctx.name)}`,
     { headers: { authorization: `Bearer ${ctx.callerToken}` }, timeoutMs: 9 * 60_000 },
+    { signal: ctx.abort.signal },
   )
   let buf = ''
   for await (const chunk of feed) {
@@ -173,10 +370,32 @@ async function holdChannel($: EngineArg, ctx: Ctx): Promise<void> {
     while ((i = buf.indexOf('\n\n')) >= 0) {
       const frame = buf.slice(0, i)
       buf = buf.slice(i + 2)
-      void handleFrame($, ctx, frame)
+      handleFrame($, ctx, frame).catch((err) => log($, ctx, `response failed: ${String(err)}`))
     }
   }
-  await feed.result
+  if (ctx.stopped) return
+  // The stream yields the body whatever its status: an error answer arrives as
+  // ordinary pieces, so the status must be read from the result.
+  const res = await feed.result
+  if (res.ok) return
+  if (res.status === 401) {
+    // The caller token is no longer valid (peer deleted): re-register next round.
+    await forgetCallerToken($, ctx)
+  }
+  // 403 is typically "pending": keep the identity and retry with backoff until accepted.
+  throw new Error(`GET /channel -> ${res.status} ${snippet(buf)}`)
+}
+
+function snippet(text: string | undefined): string {
+  return String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
+}
+
+// Log a line, skipping an exact repeat of the previous one (a retry loop
+// would otherwise print the same failure every backoff step).
+function log($: EngineArg, ctx: Ctx, msg: string): void {
+  if (msg === ctx.lastLog) return
+  ctx.lastLog = msg
+  $.ui.log(`[cc-a2a-peer] ${msg}`)
 }
 
 async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void> {
@@ -191,6 +410,10 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
   const data = dataLines.join('\n')
   if (event === 'hello') {
     ctx.chanSecret = data.trim()
+    if (ctx.state !== 'connected') {
+      ctx.state = 'connected'
+      log($, ctx, `connected as "${ctx.name}" on ${ctx.base}`)
+    }
     return
   }
   if (event !== 'request' || !data) return
@@ -204,7 +427,7 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
 
   const answer = handleRequest($, ctx, env)
   const bodyText = JSON.stringify(answer)
-  await $.http.fetch(`${ctx.base}/channel/response/${env.id}?name=${encodeURIComponent(ctx.name)}`, {
+  const res = await $.http.fetch(`${ctx.base}/channel/response/${env.id}?name=${encodeURIComponent(ctx.name)}`, {
     method: 'POST',
     headers: { authorization: `Bearer ${ctx.callerToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -215,6 +438,7 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
       chan_secret: ctx.chanSecret,
     }),
   })
+  if (!res.ok) log($, ctx, `POST /channel/response -> ${res.status} ${snippet(res.text)}`)
 }
 
 // Route the A2A JSON-RPC request. message/send starts a task; tasks/get polls.
