@@ -5,41 +5,48 @@ import type { Register } from 'claude-code'
  *
  * It dials OUT to a switchboard-style relay (reverse channel), so the session
  * needs no open port and works inside a cloud VM with no inbound IP. Each
- * incoming A2A request is handled by spawning a subagent IN THIS SESSION
- * (no second CLI, no Docker), and its answer is posted back over the channel.
+ * incoming A2A request is handled by a subagent spawned IN THIS SESSION
+ * (no second CLI, no Docker), and the answer is posted back over the channel.
  *
- * Wire format ported from bacnh85/pi-extensions ChannelClient:
- *   - GET  /channel?name=<name>                       (SSE, Bearer <token>)
- *       event: hello   data: <chan_secret>
- *       event: request data: {id,method,path,query,headers,body_b64}
- *       event: ping    (ignored)
- *   - POST /channel/response/<id>?name=<name>          (Bearer <token>)
- *       body: {id,status,headers,body_b64,chan_secret}
- *   - POST /register                                   (Bearer <token>)
- *       body: {name, card}
+ * PROGRESS MODEL: polling (no streaming needed from the hub).
+ *   - `message/send` creates a Task, starts the subagent, and returns the Task
+ *     in state `working` immediately (does NOT block to completion).
+ *   - `tasks/get` returns the Task's current state and progress; when the
+ *     subagent finishes it is `completed` with the result.
+ *   Each poll is an independent request the one-shot reverse channel supports.
  *
- * STATUS: first draft. Pending: confirm the A2A 1.0 result shape a2a-cli
- * expects, and a live test against a deployed relay.
+ * Reverse-channel contract (bacnh85/a2a-switchboard, verified 2026-12-28):
+ *   - POST /register  Bearer <token>  {name, url (non-loopback), card}
+ *       -> returns { caller_token }  (use it for the channel, NOT the bootstrap)
+ *   - GET  /channel?name=<name>   Bearer <caller_token>  (SSE)
+ *       event hello  -> data = chan_secret ; event request -> envelope ; ping
+ *   - POST /channel/response/<id>?name=<name>  Bearer <caller_token>
+ *       {id,status,headers,body_b64,chan_secret}
  */
 
 type Opts = {
-  /** Relay base URL, e.g. https://hub.example/ (default: local for testing). */
   relayUrl?: string
-  /** This peer's name in the relay directory / Agent Card. */
   peerName?: string
 }
 
-/** Loose stand-in for the engine interface until the real types are laid. */
 type EngineArg = any
+
+type Task = {
+  id: string
+  state: 'working' | 'completed' | 'failed'
+  text: string
+  progress: string[]
+}
 
 type Ctx = {
   base: string
   name: string
-  token: string
+  token: string        // bootstrap/gateway token (from env) — used only to register
+  callerToken: string  // returned by /register — used for the channel
   chanSecret: string
   stopped: boolean
-  /** Pending subagent answers keyed by agentId. */
-  waiters: Map<string, (answer: string) => void>
+  tasks: Map<string, Task>
+  agentToTask: Map<string, string>
 }
 
 type Envelope = {
@@ -60,26 +67,44 @@ export const register: Register = (on, options) => {
     base: (cfg.relayUrl || 'http://127.0.0.1:8080').replace(/\/+$/, ''),
     name: cfg.peerName || 'claude-cloud',
     token: '',
+    callerToken: '',
     chanSecret: '',
     stopped: false,
-    waiters: new Map(),
+    tasks: new Map(),
+    agentToTask: new Map(),
   }
 
-  // Capture each subagent's result (its answer arrives as turn.complete).
+  // The subagent's final answer arrives as turn.complete -> completes the task.
   on('turn.complete', ($, e, next) => {
     const id = e.agentId
     if (id) {
-      const w = ctx.waiters.get(id)
-      if (w) {
-        ctx.waiters.delete(id)
-        w(e.answer ?? '')
+      const taskId = ctx.agentToTask.get(id)
+      if (taskId) {
+        ctx.agentToTask.delete(id)
+        const t = ctx.tasks.get(taskId)
+        if (t) {
+          t.state = 'completed'
+          t.text = e.answer ?? ''
+        }
+      }
+    }
+    return next(e)
+  })
+
+  // Best-effort progress: note each tool the runner subagent invokes.
+  on('tool.call', ($, e, next) => {
+    const id = e.agentId
+    if (id) {
+      const taskId = ctx.agentToTask.get(id)
+      if (taskId) {
+        const t = ctx.tasks.get(taskId)
+        if (t && t.progress.length < 200) t.progress.push(`· ${String(e.tool)}`)
       }
     }
     return next(e)
   })
 
   on('session.start', async ($, e, next) => {
-    // $.env.get takes a literal name (so reads can be listed).
     ctx.token = (await $.env.get('CC_A2A_RELAY_TOKEN')) || ''
     try {
       await $.agent.register({
@@ -91,7 +116,6 @@ export const register: Register = (on, options) => {
     } catch (err) {
       $.ui.log(`[cc-a2a-peer] agent.register failed: ${String(err)}`)
     }
-    // The reverse-channel loop lives for the whole session.
     void channelLoop($, ctx)
     return next(e)
   })
@@ -118,25 +142,28 @@ async function channelLoop($: EngineArg, ctx: Ctx): Promise<void> {
   }
 }
 
+// Register the peer and capture the caller_token the channel requires.
 async function registerPeer($: EngineArg, ctx: Ctx): Promise<void> {
-  const card = {
-    name: ctx.name,
-    description: 'Claude Code session (cloud), reachable via relay reverse channel.',
-    url: `${ctx.base}/peer/${ctx.name}/`,
-  }
-  await $.http.fetch(`${ctx.base}/register`, {
+  const url = `${ctx.base}/peer/${ctx.name}/` // non-loopback metadata; we use the channel
+  const card = { name: ctx.name, description: 'Claude Code session via reverse channel.', url }
+  const res = await $.http.fetch(`${ctx.base}/register`, {
     method: 'POST',
     headers: { authorization: `Bearer ${ctx.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: ctx.name, card }),
+    body: JSON.stringify({ name: ctx.name, url, card }),
   })
+  let parsed: any = {}
+  try {
+    parsed = JSON.parse(res.text ?? '{}')
+  } catch {
+    /* ignore */
+  }
+  ctx.callerToken = parsed.caller_token || ctx.token
 }
 
-// Hold the SSE reverse channel. $.http.stream caps at ~10 min, so we return
-// on end and the loop reconnects.
 async function holdChannel($: EngineArg, ctx: Ctx): Promise<void> {
   const feed = $.http.stream(
     `${ctx.base}/channel?name=${encodeURIComponent(ctx.name)}`,
-    { headers: { authorization: `Bearer ${ctx.token}` }, timeoutMs: 9 * 60_000 },
+    { headers: { authorization: `Bearer ${ctx.callerToken}` }, timeoutMs: 9 * 60_000 },
   )
   let buf = ''
   for await (const chunk of feed) {
@@ -175,11 +202,11 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
   }
   if (!env.body_b64 || env.body_b64.length > MAX_B64) return
 
-  const answer = await handleRequest($, ctx, env)
+  const answer = handleRequest($, ctx, env)
   const bodyText = JSON.stringify(answer)
   await $.http.fetch(`${ctx.base}/channel/response/${env.id}?name=${encodeURIComponent(ctx.name)}`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${ctx.token}`, 'content-type': 'application/json' },
+    headers: { authorization: `Bearer ${ctx.callerToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({
       id: env.id,
       status: 200,
@@ -190,47 +217,85 @@ async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void>
   })
 }
 
-// Parse the A2A JSON-RPC request, run it as a subagent, build the result.
-async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unknown> {
+// Route the A2A JSON-RPC request. message/send starts a task; tasks/get polls.
+function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): unknown {
   let rpc: any = null
   try {
     rpc = JSON.parse(b64decode(env.body_b64))
   } catch {
-    /* fall through */
+    /* ignore */
   }
   const rpcId = rpc?.id ?? null
   const method: string = rpc?.method ?? ''
-  if (method !== 'message/send' && method !== 'SendMessage') {
-    return { jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: 'method not supported' } }
+
+  if (method === 'message/send' || method === 'SendMessage') {
+    const parts = rpc?.params?.message?.parts ?? []
+    const prompt = parts
+      .filter((p: any) => typeof p?.text === 'string')
+      .map((p: any) => p.text)
+      .join('\n')
+      .trim()
+    if (!prompt) return rpcError(rpcId, -32602, 'no text in message')
+    const taskId = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    const task: Task = { id: taskId, state: 'working', text: '', progress: [] }
+    ctx.tasks.set(taskId, task)
+    // Start the work; do NOT await — the caller polls tasks/get.
+    void startTask($, ctx, taskId, prompt)
+    return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
   }
-  const parts = rpc?.params?.message?.parts ?? []
-  const prompt = parts
-    .filter((p: any) => p?.kind === 'text' || typeof p?.text === 'string')
-    .map((p: any) => p.text)
-    .join('\n')
-    .trim()
-  if (!prompt) {
-    return { jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'no text in message' } }
+
+  if (method === 'tasks/get' || method === 'GetTask') {
+    const taskId: string = rpc?.params?.id ?? rpc?.params?.taskId ?? ''
+    const task = ctx.tasks.get(taskId)
+    if (!task) return rpcError(rpcId, -32001, 'task not found')
+    return { jsonrpc: '2.0', id: rpcId, result: taskObject(task) }
   }
-  const answer = await runTask($, ctx, prompt)
-  // Minimal A2A 1.0 message result. TODO: confirm exact shape against a2a-cli.
-  return {
-    jsonrpc: '2.0',
-    id: rpcId,
-    result: {
-      kind: 'message',
-      role: 'agent',
-      parts: [{ kind: 'text', text: answer }],
-      messageId: `msg-${env.id}`,
-    },
+
+  return rpcError(rpcId, -32601, `method not supported: ${method}`)
+}
+
+async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string): Promise<void> {
+  try {
+    const spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
+    if (spawned.deny || !spawned.agentId) {
+      const t = ctx.tasks.get(taskId)
+      if (t) {
+        t.state = 'failed'
+        t.text = `error: ${spawned.deny ?? 'spawn failed'}`
+      }
+      return
+    }
+    ctx.agentToTask.set(spawned.agentId, taskId)
+  } catch (err) {
+    const t = ctx.tasks.get(taskId)
+    if (t) {
+      t.state = 'failed'
+      t.text = `error: ${String(err)}`
+    }
   }
 }
 
-async function runTask($: EngineArg, ctx: Ctx, prompt: string): Promise<string> {
-  const spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
-  if (spawned.deny || !spawned.agentId) return `error: ${spawned.deny ?? 'spawn failed'}`
-  const agentId: string = spawned.agentId
-  return await new Promise<string>((resolve) => ctx.waiters.set(agentId, resolve))
+// Minimal A2A 1.0 Task. TODO: confirm exact shape against a2a-cli.
+function taskObject(t: Task): unknown {
+  const progressText = t.progress.length ? t.progress.join('\n') : 'working…'
+  const body = t.state === 'completed' || t.state === 'failed' ? t.text : progressText
+  return {
+    kind: 'task',
+    id: t.id,
+    contextId: t.id,
+    status: {
+      state: t.state,
+      message: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: body }] },
+    },
+    artifacts:
+      t.state === 'completed'
+        ? [{ artifactId: 'result', parts: [{ kind: 'text', text: t.text }] }]
+        : [],
+  }
+}
+
+function rpcError(id: unknown, code: number, message: string): unknown {
+  return { jsonrpc: '2.0', id, error: { code, message } }
 }
 
 /* --- base64 over UTF-8, no Node/DOM globals in the mod environment --- */
