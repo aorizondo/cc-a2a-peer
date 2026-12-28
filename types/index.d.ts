@@ -5,8 +5,13 @@
 // been replaced (a /reload-plugins or an update) and retires.
 export type Generation = number
 
+// True while a copy of this session runs the connection loop. A reloaded copy
+// connects at once only when the copy it replaces was connected, so a reload
+// inside an idle pre-started (spare) background session does not connect it.
+export type Active = boolean
+
 declare module 'claude-code' {
   interface PluginState {
-    'cc-a2a-peer': { generation: Generation }
+    'cc-a2a-peer': { generation: Generation; active: Active }
   }
 }

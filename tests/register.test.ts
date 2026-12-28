@@ -404,10 +404,10 @@ describe('plugin reload', () => {
     return map
   }
 
-  test('after a reload the new copy connects at once', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+  test('after a reload of a connected copy, the new copy connects at once', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
     mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
     memStore(on)
-    const state = memState(on, { 'cc-a2a-peer.generation': 1 })
+    const state = memState(on, { 'cc-a2a-peer.generation': 1, 'cc-a2a-peer.active': true })
     const clock = mock.clock(on)
     const hub = fakeHub(on)
 
@@ -416,6 +416,19 @@ describe('plugin reload', () => {
 
     expect(state.get('cc-a2a-peer.generation')).toBe(2)
     expect(channels(hub.calls).length).toBeGreaterThan(0)
+  })
+
+  test('a reload inside an idle (spare) session does not connect it', { options: { relayUrl: BASE, peerName: 'p1' } }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    memState(on, { 'cc-a2a-peer.generation': 1 })
+    const clock = mock.clock(on)
+    const hub = fakeHub(on)
+
+    await start($)
+    await clock.settle()
+
+    expect(hub.calls.length).toBe(0)
   })
 
   test('a copy replaced by a newer one closes its channel and stops', { options: OPTIONS }, async ($, on) => {
@@ -435,5 +448,26 @@ describe('plugin reload', () => {
 
     expect(hub.calls.length).toBe(before)
     expect(hub.calls.some((c) => c.method === 'DELETE')).toBe(false)
+  })
+})
+
+describe('a process with no session', () => {
+  test('when the runner cannot be spawned here, it leaves the hub', { options: OPTIONS }, async ($, on) => {
+    mock.env(on, { CC_A2A_RELAY_TOKEN: BOOT })
+    memStore(on)
+    const clock = mock.clock(on)
+    const rpc = { jsonrpc: '2.0', id: 7, method: 'message/send', params: { message: { parts: [{ kind: 'text', text: 'hola' }] }, configuration: { blocking: false } } }
+    const frame = `event: request\ndata: ${JSON.stringify({ id: 'r1', method: 'POST', path: '/', body_b64: btoa(JSON.stringify(rpc)) })}\n\n`
+    const hub = fakeHub(on, {}, frame)
+    on('agent.spawn', () => ({ deny: '$.tool.call is not available in this mode: no session is bound in this process' }))
+
+    await start($)
+    await clock.settle()
+    const before = hub.calls.length
+    await clock.advance(10_000)
+
+    expect(hub.calls.some((c) => c.method === 'DELETE' && c.auth === 'ct-1')).toBe(true)
+    expect(hub.peers.p1).toBeUndefined()
+    expect(hub.calls.filter((c) => c.method !== 'DELETE').length).toBeLessThanOrEqual(before)
   })
 })

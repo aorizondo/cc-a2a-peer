@@ -77,6 +77,7 @@ type Ctx = {
 
 const COMMAND = 'a2a-peer'
 const GEN = { plugin: 'cc-a2a-peer', key: 'generation' } as const
+const ACTIVE = { plugin: 'cc-a2a-peer', key: 'active' } as const
 
 // A registration problem retrying cannot fix (missing/invalid token, revoked peer).
 class Fatal extends Error {}
@@ -152,7 +153,7 @@ export const register: Register = (on, options) => {
         const t = ctx.tasks.get(taskId)
         if (t && t.progress.length < 200) t.progress.push(`· ${String(e.tool)}`)
         // Show it in this session too: the runner works in the background.
-        if (t) $.ui.status(`A2A ▸ ${String(e.tool)} (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
+        if (t) uiStatus($, `A2A ▸ ${String(e.tool)} (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
       }
     }
     return next(e)
@@ -192,19 +193,21 @@ export const register: Register = (on, options) => {
     ctx.name = resolvePeerName(envName || ctx.name, ctx.sessionId)
     // A reload (or an update) runs this again in a fresh copy and tells the old
     // copy nothing: bump the generation so the old one sees it and retires.
-    let previous = 0
+    let wasActive = false
     try {
-      previous = Number((await $.state.get(GEN)).value ?? 0)
+      const previous = Number((await $.state.get(GEN)).value ?? 0)
       ctx.gen = previous + 1
       await $.state.set(GEN, ctx.gen)
+      wasActive = previous > 0 && (await $.state.get(ACTIVE)).value === true
     } catch {
       ctx.gen = 0
     }
     // By default wait for the first prompt: the daemon's pre-started (spare)
     // background sessions boot fully but never get one, so they never take
     // the name. A scheduled or headless run gets its prompt at once. After a
-    // reload the session is already in use: take over at once.
-    if (ctx.connectOnStart || previous > 0) startLoop($, ctx)
+    // reload, take over at once only if the replaced copy was connected (a
+    // spare's plugin is reloaded too on an update, and must stay idle).
+    if (ctx.connectOnStart || wasActive) startLoop($, ctx)
     return next(e)
   })
 
@@ -227,6 +230,7 @@ export const register: Register = (on, options) => {
     if (verb === 'disconnect') {
       ctx.stopped = true
       ctx.abort?.abort()
+      setActive($, ctx, false)
       const freed = await deregister($, ctx, 3000)
       ctx.state = 'stopped'
       return { text: freed ? `Disconnected and deregistered "${ctx.name}".` : `Disconnected "${ctx.name}".` }
@@ -249,10 +253,18 @@ export const register: Register = (on, options) => {
   })
 }
 
+function setActive($: EngineArg, ctx: Ctx, on: boolean): void {
+  if (!ctx.gen) return
+  Promise.resolve()
+    .then(() => $.state.set(ACTIVE, on))
+    .catch(() => {})
+}
+
 function startLoop($: EngineArg, ctx: Ctx): void {
   if (ctx.running) return
   ctx.running = true
   ctx.started = true
+  setActive($, ctx, true)
   // Renew the identity lease while this session holds it.
   ctx.beat?.cancel()
   ctx.beat = $.clock.every(BEAT_MS, () => {
@@ -337,6 +349,7 @@ async function channelLoop($: EngineArg, ctx: Ctx): Promise<void> {
     } catch (err) {
       if (err instanceof Fatal) {
         ctx.state = 'stopped'
+        setActive($, ctx, false)
         log($, ctx, `stopped: ${err.message}`)
         return
       }
@@ -522,7 +535,28 @@ function snippet(text: string | undefined): string {
 function log($: EngineArg, ctx: Ctx, msg: string): void {
   if (msg === ctx.lastLog) return
   ctx.lastLog = msg
-  $.ui.log(`[cc-a2a-peer] ${msg}`)
+  try {
+    $.ui.log(`[cc-a2a-peer] ${msg}`)
+  } catch {
+    /* no UI in this process */
+  }
+}
+
+// UI calls never break the flow: a process with no session may refuse them.
+function uiToast($: EngineArg, text: string): void {
+  try {
+    $.ui.toast(text)
+  } catch {
+    /* no UI in this process */
+  }
+}
+
+function uiStatus($: EngineArg, text: string | undefined): void {
+  try {
+    $.ui.status(text)
+  } catch {
+    /* no UI in this process */
+  }
 }
 
 async function handleFrame($: EngineArg, ctx: Ctx, frame: string): Promise<void> {
@@ -594,8 +628,8 @@ async function handleRequest($: EngineArg, ctx: Ctx, env: Envelope): Promise<unk
     const taskId = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
     const task = newTask(taskId)
     ctx.tasks.set(taskId, task)
-    $.ui.toast(`A2A task received: ${oneLine(prompt, 100)}`)
-    $.ui.status(`A2A ▸ starting (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
+    uiToast($, `A2A task received: ${oneLine(prompt, 100)}`)
+    uiStatus($, `A2A ▸ starting (${workingCount(ctx)} task${workingCount(ctx) === 1 ? '' : 's'})`)
     log($, ctx, `task ${taskId} received: ${oneLine(prompt, 200)}`)
     void startTask($, ctx, taskId, prompt)
     const blocking = rpc?.params?.configuration?.blocking
@@ -635,6 +669,7 @@ function settleTask(t: Task, state: 'completed' | 'failed', text: string): void 
 async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string): Promise<void> {
   try {
     const spawned = await $.agent.spawn({ subagentType: RUNNER, prompt, description: 'a2a task' })
+    if (spawned.deny && NO_SESSION.test(String(spawned.deny))) throw new Error(String(spawned.deny))
     if (spawned.deny || !spawned.agentId) {
       const t = ctx.tasks.get(taskId)
       if (t) {
@@ -645,11 +680,39 @@ async function startTask($: EngineArg, ctx: Ctx, taskId: string, prompt: string)
     }
     ctx.agentToTask.set(spawned.agentId, taskId)
   } catch (err) {
+    const msg = String(err)
     const t = ctx.tasks.get(taskId)
+    if (NO_SESSION.test(msg)) {
+      // This process has no session to run work in (e.g. an unclaimed spare
+      // background session): it must not hold the name. Leave the hub.
+      if (t) settleTask(t, 'failed', `peer "${ctx.name}" is not in a running session; try again`)
+      void leaveHub($, ctx, 'this process has no session to run tasks in')
+      return
+    }
     if (t) {
-      settleTask(t, 'failed', `error: ${String(err)}`)
+      settleTask(t, 'failed', `error: ${msg}`)
       announceEnd($, ctx, t)
     }
+  }
+}
+
+// What the engine answers when this process has no session to run an agent in.
+const NO_SESSION = /not available in this mode|no session is bound/i
+
+async function leaveHub($: EngineArg, ctx: Ctx, why: string): Promise<void> {
+  ctx.stopped = true
+  ctx.state = 'stopped'
+  ctx.abort?.abort()
+  setActive($, ctx, false)
+  try {
+    await deregister($, ctx, 3000)
+  } catch {
+    /* best effort */
+  }
+  try {
+    log($, ctx, `stopped: ${why}`)
+  } catch {
+    /* no UI here */
   }
 }
 
@@ -673,10 +736,10 @@ function oneLine(text: string, max: number): string {
 
 // Tell this session a task ended, and keep the status line in step.
 function announceEnd($: EngineArg, ctx: Ctx, t: Task): void {
-  $.ui.toast(t.state === 'completed' ? `A2A task done: ${oneLine(t.text, 100)}` : `A2A task failed: ${oneLine(t.text, 100)}`)
+  uiToast($, t.state === 'completed' ? `A2A task done: ${oneLine(t.text, 100)}` : `A2A task failed: ${oneLine(t.text, 100)}`)
   log($, ctx, `task ${t.id} ${t.state}`)
   const n = workingCount(ctx)
-  $.ui.status(n ? `A2A ▸ ${n} task${n === 1 ? '' : 's'} working` : undefined)
+  uiStatus($, n ? `A2A ▸ ${n} task${n === 1 ? '' : 's'} working` : undefined)
 }
 
 // Minimal A2A 1.0 Task. TODO: confirm exact shape against a2a-cli.

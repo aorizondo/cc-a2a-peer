@@ -72,7 +72,10 @@ name) and uses it from then on:
   the old one nothing, so each copy records a generation in `$.state`: the old
   copy sees the newer one on its next channel frame (keep-alives come every
   ~15 s) and closes its channel; the new copy connects at once and takes over
-  the identity through the lease.
+  the identity through the lease — only when the copy it replaced was
+  connected, so a reload inside an idle spare session leaves it idle.
+- A process with no session to run an agent in (an unclaimed spare) that
+  receives a task answers it failed and leaves the hub, freeing the name.
 - On exit the plugin deregisters (`DELETE /register`) so the name is free for
   the next session. `/clear` keeps the peer registered (the process goes on).
 
